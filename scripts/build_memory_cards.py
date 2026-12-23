@@ -17,10 +17,14 @@ import argparse
 import json
 import re
 import shutil
+import sqlite3
 import urllib.request
+import zlib
 from pathlib import Path
 
 WTFM_CSS = Path("C:/Users/sealongwang/.workbuddy/skills/sl-web/web/wtfm.css")
+CACHE_DB = Path("C:/Users/sealongwang/.cache/kdcache/kd_data.db")
+DAILY_DIR = Path("D:/Daily")
 BRAIN_URL = "http://brain.localhost/api/call"
 
 
@@ -32,17 +36,42 @@ def brain_call(op: str, params: dict, timeout: float = 6.0) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def collect_words(daily: Path) -> list[str]:
-    words: list[str] = []
+def collect_words(daily: Path, cache_db: Path) -> list[dict]:
+    """Historical words: the kd cache DB (all past queries, with definitions)
+    plus any D:/Daily/kd_*.txt logs. Most recently queried first."""
+    words: list[dict] = []
     seen: set[str] = set()
+
+    def add(front: str, back: str = "", ts: str = "") -> None:
+        w = str(front or "").strip()
+        if not w or w.startswith("#") or w.lower() == "exit" or w.lower() in seen:
+            return
+        seen.add(w.lower())
+        words.append({"front": w, "back": back[:300], "ts": ts})
+
+    if cache_db.is_file():
+        try:
+            con = sqlite3.connect("file:" + cache_db.as_posix() + "?mode=ro", uri=True)
+            for table in ("en", "ch"):
+                for q, detail, ts in con.execute(
+                        f"select query, detail, update_time from {table} order by update_time desc"):
+                    back = ""
+                    try:
+                        obj = json.loads(zlib.decompress(detail).decode("utf-8"))
+                        para = " ".join(str(x) for x in (obj.get("para") or []))
+                        pron = obj.get("pron") or {}
+                        p = " / ".join(f"{k}:{v}" for k, v in pron.items() if v)
+                        back = (p + "  " + para).strip()
+                    except Exception:
+                        pass
+                    add(q, back, str(ts or ""))
+            con.close()
+        except Exception as e:
+            print("kd cache DB unavailable:", e)
+
     for f in sorted(daily.glob("kd_*.txt")):
         for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
-            w = line.strip()
-            if not w or w.startswith("#") or w.lower() == "exit":
-                continue
-            if w.lower() not in seen:
-                seen.add(w.lower())
-                words.append(w)
+            add(line.strip())
     return words
 
 
@@ -82,20 +111,21 @@ def collect_brain_cards(limit: int = 40) -> list[dict]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--daily-dir", default="D:/Daily")
+    ap.add_argument("--cache-db", default=str(CACHE_DB))
     ap.add_argument("--out", default="D:/MySrc/kdict/web/memory-cards.html")
-    ap.add_argument("--brain-limit", type=int, default=40)
+    ap.add_argument("--brain-limit", type=int, default=500)
     args = ap.parse_args()
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    words = collect_words(Path(args.daily_dir))
+    words = collect_words(Path(args.daily_dir), Path(args.cache_db))
     brain = collect_brain_cards(args.brain_limit)
     data = {"words": words, "brainCards": brain,
             "intervals": [0, 1, 2, 4, 7, 15, 30],
             "generatedAt": __import__("datetime").datetime.now().isoformat(timespec="seconds")}
 
-    word_cards = [{"id": "w:" + w.lower(), "kind": "word", "front": w,
-                   "back": "", "title": w} for w in words]
+    word_cards = [{"id": "w:" + w["front"].lower(), "kind": "word",
+                   "front": w["front"], "back": w["back"], "title": w["front"]} for w in words]
     (out.parent / "memory-cards-data.js").write_text(
         "window.MC_DATA = " + json.dumps(data, ensure_ascii=False, indent=1) + ";\n",
         encoding="utf-8", newline="\n")
@@ -104,7 +134,9 @@ def main() -> int:
         shutil.copy2(WTFM_CSS, out.parent / "wtfm.css")
     out.write_text(HTML, encoding="utf-8", newline="\n")
     print(json.dumps({"ok": True, "out": str(out), "wordCards": len(word_cards),
-                      "brainCards": len(brain), "css": (out.parent / "wtfm.css").is_file()},
+                      "withDefinition": sum(1 for w in words if w["back"]),
+                      "brainCards": len(brain), "css": (out.parent / "wtfm.css").is_file(),
+                      "dataBytes": (out.parent / "memory-cards-data.js").stat().st_size},
                      ensure_ascii=False))
     return 0
 
@@ -150,7 +182,9 @@ JS = r"""/* Kolb's Learning Cycle (CE/RO/AC/AE) x Ebbinghaus forgetting curve.
   const KEY = 'mc-progress-v1', CKEY = 'mc-compress-v1';
   const DAY = 86400000;
   const all = [].concat(
-    D.words.map(w => ({ id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w })),
+    D.words.map(w => typeof w === 'string'
+      ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w }
+      : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'', title:w.front }),
     D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title })));
   const byId = Object.fromEntries(all.map(c => [c.id, c]));
   let progress = {};
@@ -239,7 +273,8 @@ JS = r"""/* Kolb's Learning Cycle (CE/RO/AC/AE) x Ebbinghaus forgetting curve.
         if (s.key === 'CE' || s.key === 'RO') $('mc-card-back').hidden = false;
         if (s.key === 'AC' && ta.value.trim()) {
           const r = rec(c.id); r.note = ta.value.trim(); save();
-          if (c.kind === 'word') $('mc-card-back').textContent = '我的理解：' + r.note;
+          if (c.kind === 'word') $('mc-card-back').textContent =
+            (c.back ? c.back + '\n\n' : '') + '我的理解：' + r.note;
         }
         box.classList.add('done'); b.disabled = true; ta.disabled = true;
         if (i === STEPS.length - 1) showGrade(c.id);
