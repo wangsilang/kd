@@ -26,3 +26,6 @@ data/
 
 # Go workspace file
 go.work
+
+# generated local memory-card page (contains sl-brain card snapshots; never commit)
+web/
