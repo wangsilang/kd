@@ -21,7 +21,11 @@ eg.bi fields, capped at RICH_BUDGET recent cards to bound the data file.
 sl-brain cards keep structured claim / evidence / links / sources / metaShort
 fields from card_get(body) and card_list meta, so they are first-class cards.
 Use --shell-only to refresh html/js/css; --data-only to recollect word cards and
-refresh sl-brain cards (--keep-brain keeps the old snapshot).
+refresh the sl-brain snapshot (--keep-brain keeps the old snapshot).
+At runtime the page auto-syncs with the sl-brain card pool through the
+same-origin /api/call bridge configured in C:/ProgramData/Caddy/sites/cards.caddy
+(card_list + card_get, read-only, cached in localStorage); the generated
+snapshot is only the offline fallback.
 """
 from __future__ import annotations
 
@@ -280,6 +284,8 @@ HTML = """<!doctype html>
     <div class="mc2-date" id="mc2-date"></div>
   </div>
   <div class="mc2-progress"><div class="mc2-progress-bar"><i id="mc2-progress-fill"></i></div><span id="mc2-progress-text">今日待学 —</span></div>
+  <div class="mc2-pool"><span id="mc2-pool-text">卡片池：本地快照 —</span>
+    <button type="button" class="mc2-pool-refresh" id="mc2-pool-refresh">刷新卡片池</button></div>
   <nav class="mc2-tabs" role="tablist" aria-label="页面切换">
     <button type="button" class="mc2-tab active" data-view="study" role="tab" aria-selected="true">复习</button>
     <button type="button" class="mc2-tab" data-view="library" role="tab" aria-selected="false">牌库</button>
@@ -363,6 +369,7 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   const $ = id => document.getElementById(id);
   const D = window.MC_DATA || { words: [], brainCards: [], intervals: [0,1,2,4,7,15,30] };
   const KEY = 'mc-progress-v1', HKEY = 'mc-history-v1', SKEY = 'mc-settings-v1', CKEY = 'mc-compress-v1';
+  const POOL = 'mc-brain-pool-v1', POOL_TTL = 6 * 3600000, POLL = 5 * 60000;
   const DAY = 86400000, INTS = D.intervals;
   const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k) || 'null') || d; } catch (e) { return d; } };
   let progress = load(KEY, {}), hist = load(HKEY, []);
@@ -372,15 +379,19 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   const settings = Object.assign({ feedback:true, pad:false, known:true, pause:true }, load(SKEY, {}));
   const saveSettings = () => localStorage.setItem(SKEY, JSON.stringify(settings));
 
-  const all = [].concat(
-    D.words.map(w => typeof w === 'string'
-      ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w, eg:[], bi:[] }
-      : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'',
-          title:w.front, eg:w.eg||[], bi:w.bi||[] }),
-    D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title,
-      eg:[], bi:[], claim:c.claim||'', evidence:c.evidence||'', links:c.links||[],
-      sources:c.sources||'', metaShort:c.metaShort||'' })));
-  const byId = Object.fromEntries(all.map(c => [c.id, c]));
+  let all, byId;
+  function buildIndex() {
+    all = [].concat(
+      D.words.map(w => typeof w === 'string'
+        ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w, eg:[], bi:[] }
+        : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'',
+            title:w.front, eg:w.eg||[], bi:w.bi||[] }),
+      D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title,
+        eg:[], bi:[], claim:c.claim||'', evidence:c.evidence||'', links:c.links||[],
+        sources:c.sources||'', metaShort:c.metaShort||'' })));
+    byId = Object.fromEntries(all.map(c => [c.id, c]));
+  }
+  buildIndex();
   const rec = id => progress[id] || (progress[id] = { stage:0, due:0, reps:0, lapses:0, last:0 });
   const shuffled = a => a.slice().sort(() => Math.random() - 0.5);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
@@ -997,10 +1008,134 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   $('mc-generated').textContent = '生成于 ' + (D.generatedAt || '').slice(0, 16).replace('T', ' ');
   $('mc2-date').textContent = new Date().toLocaleDateString('zh-CN', { month:'long', day:'numeric', weekday:'long' });
 
-  session.q = queue();
-  renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention();
-  renderCalendar(); renderSettings(); renderToolbar();
-  if (session.q.length) openCard(session.q[0].id, true);
+  /* ---------- live sl-brain card pool (same-origin /api/call bridge) ----------
+   * The Caddy site proxies /api/call to the sl-brain backend, so the page reads
+   * the card pool without CORS. Read-only: card_list + card_get, never writes. */
+  function brainCall(op, params) {
+    return fetch('/api/call', { method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ op, params, agent:'cards' }) }).then(r => {
+        if (!r.ok) throw new Error(op + ' HTTP ' + r.status);
+        return r.json();
+      });
+  }
+  function plainBody(body) {
+    return String(body || '').replace(/^>.*?\[!.*?\].*$/gm, '')
+      .replace(/^[#>\-*]+\s*/gm, '').replace(/\[\[(.*?)\]\]/g, '$1')
+      .replace(/\s+/g, ' ').trim().slice(0, 320);
+  }
+  function cardSections(body) {
+    const out = { claim:'', evidence:'', links:[], sources:'' };
+    let cur = null;
+    String(body || '').split('\n').forEach(line => {
+      if (line.startsWith('## ')) {
+        const h = line.slice(3).trim();
+        cur = h === '证据' ? 'evidence' : (h === '关联' || h === '产出知识卡') ? 'links'
+            : h === '来源' ? 'sources' : null;
+        return;
+      }
+      if (/^>\s*\[!/.test(line)) return;
+      const m = line.match(/^>\s*(.+)$/);
+      if (m && !out.claim) out.claim = m[1].trim();
+      if (cur === 'evidence' && /^\s*-\s/.test(line)) out.evidence += line.replace(/^\s*-\s*/, '') + '\n';
+      else if (cur === 'links') {
+        const re = /\[\[(.*?)\]\]/g; let x;
+        while ((x = re.exec(line))) out.links.push(x[1]);
+      } else if (cur === 'sources' && line.trim())
+        out.sources += line.trim().replace(/^-\s*/, '').replace(/`/g, '') + '\n';
+    });
+    out.evidence = out.evidence.replace(/\[\[(.*?)\]\]/g, '$1').trim().slice(0, 500);
+    out.sources = out.sources.trim().slice(0, 240);
+    out.links = out.links.slice(0, 4);
+    return out;
+  }
+  function metaShort(c) {
+    return [['类型','type'],['立场','stance'],['置信','confidence'],['半衰期','half_life_days'],
+            ['更新','updated'],['标签','key']]
+      .map(([l, k]) => c[k] ? l + ' ' + String(c[k]).slice(0, 60) : '')
+      .filter(Boolean).join(' · ');
+  }
+  function toCard(c, body) {
+    const front = c.aspect || c.title || c.id;
+    const sec = cardSections(body), back = plainBody(body) || front;
+    let claim = sec.claim || back;
+    if (claim === front) claim = back;
+    return { id:'b:' + c.id, kind:'brain', front, back, title:c.title || front,
+      tags:c.key || '', claim, evidence:sec.evidence,
+      links:sec.links.map(ref => {
+        const m = ref.match(/[kse]-[0-9a-f]{8,}/);
+        return '[Card#ID/' + (m ? m[0] : 'ref') + '#' + ref.slice(0, 60) + ']';
+      }), sources:sec.sources, metaShort:metaShort(c), bodyHash:c.body_hash || '' };
+  }
+  async function fetchPool() {
+    const l = await brainCall('card_list', { limit:500 });
+    const list = Array.isArray(l.cards) ? l.cards : [], out = [];
+    for (let i = 0; i < list.length; i += 6) {
+      const got = await Promise.all(list.slice(i, i + 6).map(async c => {
+        let body = '';
+        try { const g = await brainCall('card_get', { id:c.id }); body = g.body || ''; } catch (e) {}
+        return toCard(c, body);
+      }));
+      out.push(...got);
+    }
+    return out;
+  }
+  const poolSig = cards => (cards || []).map(c => c.id + ':' + (c.bodyHash || '')).join('|');
+  const currentView = () => document.querySelector('.mc2-tab.active')?.dataset.view || 'study';
+  function renderAll() {
+    renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention();
+    renderCalendar(); renderSettings(); renderToolbar();
+  }
+  function poolText(label, n, at) {
+    $('mc2-pool-text').textContent = '卡片池：' + label + ' · sl-brain ' + n + ' 张' +
+      (at ? ' · ' + new Date(at).toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit' }) : '');
+  }
+  function applyPool(cards, label, at) {
+    const view = currentView(), keep = state.card ? state.card.id : null;
+    D.brainCards = cards; buildIndex();
+    let q = queue();
+    if (keep && byId[keep]) q = [byId[keep]].concat(q.filter(c => c.id !== keep)).slice(0, 20);
+    session = { q, i:0, done:0, stack:[] };
+    renderAll();
+    if (q.length) openCard(q[0].id, true);
+    switchView(view);
+    poolText(label, cards.length, at);
+  }
+  let syncing = false, lastSync = 0, retryTimer = null;
+  async function syncPool(force) {
+    if (syncing) return;
+    syncing = true;
+    const btn = $('mc2-pool-refresh'); btn.disabled = true;
+    $('mc2-pool-text').textContent = '卡片池：正在对接 sl-brain…';
+    try {
+      const cards = await fetchPool();
+      if (!cards.length) throw new Error('卡片池为空');
+      lastSync = Date.now();
+      localStorage.setItem(POOL, JSON.stringify({ at:lastSync, cards }));
+      if (poolSig(cards) !== poolSig(D.brainCards) || force) applyPool(cards, '已自动对接', lastSync);
+      else poolText('已自动对接', cards.length, lastSync);
+    } catch (e) {
+      poolText('离线快照（' + e.message + '）', D.brainCards.length, 0);
+      // backend is not always resident: retry automatically when it comes back
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => { if (document.visibilityState === 'visible') syncPool(); }, 30000);
+    } finally { syncing = false; btn.disabled = false; }
+  }
+  $('mc2-pool-refresh').addEventListener('click', () => syncPool(true));
+
+  // Boot: local cache or generated snapshot first, then live pool sync.
+  const cached = load(POOL, null);
+  if (cached && Array.isArray(cached.cards) && cached.cards.length && Date.now() - cached.at < POOL_TTL) {
+    applyPool(cached.cards, '本地缓存', cached.at);
+  } else {
+    poolText('离线快照', D.brainCards.length, 0);
+    session.q = queue(); renderAll();
+    if (session.q.length) openCard(session.q[0].id, true);
+  }
+  syncPool();
+  setInterval(() => { if (document.visibilityState === 'visible') syncPool(); }, POLL);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && Date.now() - lastSync > POOL_TTL) syncPool();
+  });
 })();
 """
 
