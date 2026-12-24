@@ -8,8 +8,14 @@ Sources:
 Outputs (next to --out):
   * memory-cards.html       (shell, no inline scripts)
   * memory-cards-data.js    (window.MC_DATA = {...})
-  * memory-cards.js         (Kolb x forgetting-cycle learning loop)
+  * memory-cards.js         (Kolb x forgetting-cycle loop + Markji-style card abilities)
   * wtfm.css                (copied from the shared wtfm stylesheet)
+
+Card abilities in the JS shell: answer line "---", grouped cloze [F#n#text],
+[Choice#...], rich text/link/card reference, auto cloze for plain cards,
+progressive reveal, three feedback buttons with next intervals, study toolbar,
+memory history, curves, retention and calendar.
+Use --shell-only to refresh html/js/css without recollecting card data.
 """
 from __future__ import annotations
 
@@ -114,10 +120,20 @@ def main() -> int:
     ap.add_argument("--cache-db", default=str(CACHE_DB))
     ap.add_argument("--out", default="D:/MySrc/kdict/web/memory-cards.html")
     ap.add_argument("--brain-limit", type=int, default=500)
+    ap.add_argument("--shell-only", action="store_true",
+                    help="rewrite only the html/js/css shell from embedded templates (keep data file)")
     args = ap.parse_args()
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if args.shell_only:
+        (out.parent / "memory-cards.js").write_text(JS, encoding="utf-8", newline="\n")
+        if WTFM_CSS.is_file():
+            shutil.copy2(WTFM_CSS, out.parent / "wtfm.css")
+        out.write_text(HTML, encoding="utf-8", newline="\n")
+        print(json.dumps({"ok": True, "shellOnly": True, "out": str(out),
+                          "css": (out.parent / "wtfm.css").is_file()}, ensure_ascii=False))
+        return 0
     words = collect_words(Path(args.daily_dir), Path(args.cache_db))
     brain = collect_brain_cards(args.brain_limit)
     data = {"words": words, "brainCards": brain,
@@ -146,25 +162,70 @@ HTML = """<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>记忆卡片 · Kolb × 记忆曲线</title>
 <link rel="stylesheet" href="wtfm.css">
-</head><body class="page">
-<div class="page-top"><h1>记忆卡片</h1><p>一个单词一张卡；Kolb 四阶段 × 记忆曲线，另随机抽查 sl-brain 知识卡。</p></div>
+</head><body class="page mc2-page">
+<header class="mc2-top">
+  <div class="mc2-top-row">
+    <div><h1>记忆卡片</h1><p>Kolb 四阶段 × 记忆曲线 · 答案线 / 挖空 / 选择题 / 认识·模糊·忘记</p></div>
+    <div class="mc2-date" id="mc2-date"></div>
+  </div>
+  <div class="mc2-progress"><div class="mc2-progress-bar"><i id="mc2-progress-fill"></i></div><span id="mc2-progress-text">今日待学 —</span></div>
+  <nav class="mc2-tabs" role="tablist" aria-label="页面切换">
+    <button type="button" class="mc2-tab active" data-view="study" role="tab" aria-selected="true">复习</button>
+    <button type="button" class="mc2-tab" data-view="library" role="tab" aria-selected="false">牌库</button>
+    <button type="button" class="mc2-tab" data-view="stats" role="tab" aria-selected="false">统计</button>
+  </nav>
+</header>
 <main class="page-main">
-<section class="entry-section"><div class="section-title-row"><div><h2>今日路径</h2><p id="mc-queue-info">正在生成队列…</p></div></div>
-  <div id="mc-queue" class="entry-grid"></div></section>
-<section class="entry-section"><div class="section-title-row"><div><h2>入口测验</h2><p>先考再学：随机 5 张，凭第一反应自评。</p></div></div>
-  <button type="button" id="mc-test-start" class="mc-btn">开始 5 题测验</button>
-  <div id="mc-test" class="mc-test"></div></section>
-<section class="entry-section"><div class="section-title-row"><div><h2>卡片舞台 · Kolb 四阶段</h2><p id="mc-stage-hint">从今日路径选一张卡开始。</p></div></div>
-  <div id="mc-card" class="mc-card"><span class="mc-tag" id="mc-card-tag">—</span>
-    <h3 id="mc-card-front">（未选卡片）</h3><p id="mc-card-back" hidden></p></div>
-  <div id="mc-steps" class="mc-steps"></div>
-  <div id="mc-grade" class="mc-grade" hidden></div></section>
-<section class="entry-section"><div class="section-title-row"><div><h2>今日压缩卡</h2><p>用一句话写下今天最值得带走的规律，写完即完成反馈循环。</p></div></div>
-  <textarea id="mc-compress" class="mc-textarea" rows="3" placeholder="例如：Kolb 的 AC 阶段才是把单词变成自己规则的一步"></textarea>
-  <button type="button" id="mc-compress-save" class="mc-btn">保存压缩卡</button>
-  <p id="mc-compress-status" class="mc-status" role="status" aria-live="polite"></p></section>
-<section class="entry-section"><div class="section-title-row"><div><h2>反馈与统计</h2><p id="mc-stats">—</p></div></div>
-  <button type="button" id="mc-reset" class="mc-btn">清空复习进度</button></section>
+
+<section class="mc2-view" id="mc2-view-study">
+  <div class="mc2-stage" id="mc2-stage">
+    <div class="mc2-stage-head">
+      <span class="mc-tag mc2-tag" id="mc2-card-tag">—</span>
+      <span class="mc2-stage-pos" id="mc2-card-pos">0/0</span>
+    </div>
+    <div class="mc2-card" id="mc2-card" role="button" tabindex="0" aria-label="点击卡片显示答案">
+      <div class="mc2-card-front" id="mc2-card-front">（未选卡片）</div>
+      <div class="mc2-card-body" id="mc2-card-body"></div>
+    </div>
+    <p class="mc2-hint" id="mc2-hint">点击卡片显示答案</p>
+    <button type="button" class="mc-btn mc2-show-all" id="mc2-show-all">查看答案</button>
+  </div>
+  <div id="mc-grade" class="mc-grade mc2-grade" hidden></div>
+  <div class="mc2-toolbar" id="mc2-toolbar"></div>
+
+  <details class="mc2-fold" id="mc2-kolb"><summary>深度学习 · Kolb 四阶段 <small>CE → RO → AC → AE（可选，完成后同样进入反馈）</small></summary>
+    <p id="mc-stage-hint" class="mc2-fold-hint">从今日路径选一张卡开始；此处产出会写入卡片笔记。</p>
+    <div id="mc-steps" class="mc-steps"></div>
+  </details>
+
+  <section class="entry-section"><div class="section-title-row"><div><h2>今日压缩卡</h2><p>用一句话写下今天最值得带走的规律，写完即完成反馈循环。</p></div></div>
+    <textarea id="mc-compress" class="mc-textarea" rows="3" placeholder="例如：Kolb 的 AC 阶段才是把单词变成自己规则的一步"></textarea>
+    <button type="button" id="mc-compress-save" class="mc-btn">保存压缩卡</button>
+    <p id="mc-compress-status" class="mc-status" role="status" aria-live="polite"></p></section>
+</section>
+
+<section class="mc2-view" id="mc2-view-library" hidden>
+  <section class="entry-section"><div class="section-title-row"><div><h2>今日路径</h2><p id="mc-queue-info">正在生成队列…</p></div></div>
+    <div id="mc-queue" class="entry-grid"></div></section>
+  <section class="entry-section"><div class="section-title-row"><div><h2>入口测验</h2><p>先考再学：随机 5 张，凭第一反应自评。</p></div></div>
+    <button type="button" id="mc-test-start" class="mc-btn">开始 5 题测验</button>
+    <div id="mc-test" class="mc-test"></div></section>
+  <section class="entry-section"><div class="section-title-row"><div><h2>卡片记忆历史</h2><p>点选上方任意卡片，查看其反馈记录、遗忘与难度轨迹。</p></div></div>
+    <div id="mc2-history" class="mc2-history">（未选卡片）</div></section>
+</section>
+
+<section class="mc2-view" id="mc2-view-stats" hidden>
+  <section class="entry-section"><div class="section-title-row"><div><h2>反馈与统计</h2><p id="mc-stats">—</p></div></div></section>
+  <section class="entry-section"><div class="section-title-row"><div><h2>遗忘曲线 · 难度曲线</h2><p>最近 14 天反馈中的「忘记」占比；样本越多越准。</p></div></div>
+    <div id="mc2-curves" class="mc2-curves"></div></section>
+  <section class="entry-section"><div class="section-title-row"><div><h2>记忆持久度</h2><p>当前各阶段卡片数（阶段越高，间隔越长）。</p></div></div>
+    <div id="mc2-retention" class="mc2-retention"></div></section>
+  <section class="entry-section"><div class="section-title-row"><div><h2>学习日历</h2><p>最近 35 天，有反馈记录的日子高亮（签到回顾）。</p></div></div>
+    <div id="mc2-calendar" class="mc2-calendar"></div></section>
+  <section class="entry-section"><div class="section-title-row"><div><h2>学习底栏设置</h2><p>参考墨墨「学习工具底栏」：固定返回上一张 / 隐藏答案，其余可开关。</p></div></div>
+    <div id="mc2-settings" class="mc2-settings"></div>
+    <button type="button" id="mc-reset" class="mc-btn">清空复习进度</button></section>
+</section>
 </main>
 <footer class="beian"><span>Local memory cards · no cloud push</span><span id="mc-generated"></span></footer>
 <script src="memory-cards-data.js" defer></script>
@@ -172,147 +233,555 @@ HTML = """<!doctype html>
 </body></html>
 """
 
-JS = r"""/* Kolb's Learning Cycle (CE/RO/AC/AE) x Ebbinghaus forgetting curve.
- * Four elements: one path (today's queue), one test (entry quiz),
- * one compression (daily card), one feedback loop (grade -> schedule). */
+JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve loop.
+ * Card abilities (UI/UX, not palette):
+ *  - answer line "---" -> progressive "click to show more" segments
+ *  - [F#n#text] -> grouped cloze; click a blank or blank space to reveal
+ *  - [Choice#params# ... ] -> interactive single/multi choice with answer + explanation
+ *  - [T#B#], [T#link/"url"#], [Card#ID/..#] -> rich text, link, card reference
+ *  - auto card-making: plain word/brain cards get an answer line + grouped cloze at render time
+ *  - reveal-all / hide-answer / three feedback buttons with next-interval labels
+ *  - auto next card, previous card, keyboard 1/2/3 + Space + Left + A + H
+ *  - known / pause / handwriting pad / configurable study toolbar
+ *  - memory history, forgetting & difficulty curve, retention, study calendar
+ * Data file and the generator's collection logic stay untouched. */
 (function () {
   'use strict';
   const $ = id => document.getElementById(id);
   const D = window.MC_DATA || { words: [], brainCards: [], intervals: [0,1,2,4,7,15,30] };
-  const KEY = 'mc-progress-v1', CKEY = 'mc-compress-v1';
-  const DAY = 86400000;
+  const KEY = 'mc-progress-v1', HKEY = 'mc-history-v1', SKEY = 'mc-settings-v1', CKEY = 'mc-compress-v1';
+  const DAY = 86400000, INTS = D.intervals;
+  const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k) || 'null') || d; } catch (e) { return d; } };
+  let progress = load(KEY, {}), hist = load(HKEY, []);
+  if (!Array.isArray(hist)) hist = [];
+  const save = () => localStorage.setItem(KEY, JSON.stringify(progress));
+  const saveHist = () => localStorage.setItem(HKEY, JSON.stringify(hist.slice(-4000)));
+  const settings = Object.assign({ feedback:true, pad:false, known:true, pause:true }, load(SKEY, {}));
+  const saveSettings = () => localStorage.setItem(SKEY, JSON.stringify(settings));
+
   const all = [].concat(
     D.words.map(w => typeof w === 'string'
       ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w }
       : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'', title:w.front }),
     D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title })));
   const byId = Object.fromEntries(all.map(c => [c.id, c]));
-  let progress = {};
-  try { progress = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) {}
-  const save = () => localStorage.setItem(KEY, JSON.stringify(progress));
   const rec = id => progress[id] || (progress[id] = { stage:0, due:0, reps:0, lapses:0, last:0 });
-  const fmtDue = t => t <= Date.now() ? '到期' : new Date(t).toLocaleDateString();
   const shuffled = a => a.slice().sort(() => Math.random() - 0.5);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
+    ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+  const fmtDue = t => t <= Date.now() ? '到期' : new Date(t).toLocaleDateString();
+  const dayKey = t => new Date(t).toLocaleDateString('sv-SE');
+  const label = n => n <= 0 ? '10 分钟后' : (n + ' 天后');
 
+  let session = { q: [], i: 0, done: 0, stack: [] };
+  let state = { card: null, segs: [], groups: new Set(), allGroups: new Set(),
+                revealed: new Set(), choicePicked: {} };
+
+  /* ---------- card content compiler (Markji-like syntax) ---------- */
+  function inlineMarkup(text, groups) {
+    let s = esc(text);
+    const blanks = [];
+    s = s.replace(/\[F#(\d+)#([\s\S]*?)\]/g, (m, n, v) => {
+      groups.add(Number(n)); blanks.push({ g:Number(n), v });
+      return '\u0001B' + (blanks.length - 1) + '\u0001';
+    });
+    s = s.replace(/\[T#B#([\s\S]*?)\]/g, '<b>$1</b>');
+    s = s.replace(/\[T#link\/&quot;([^&]+)&quot;#([\s\S]*?)\]/g, (m, u, t) =>
+      /^https?:\/\//.test(u.replace(/&amp;/g, '&'))
+        ? '<a href="' + u + '" target="_blank" rel="noopener">' + t + '</a>' : t);
+    s = s.replace(/\[Card#ID\/([^#]+)#([\s\S]*?)\]/g, (m, id, t) =>
+      '<span class="mc2-ref" title="卡片引用">' + t + '</span>');
+    s = s.replace(/\u0001B(\d+)\u0001/g, (m, i) => {
+      const b = blanks[Number(i)];
+      return '<span class="mc2-cloze" data-g="' + b.g + '" title="点击展开这一组挖空">' + b.v + '</span>';
+    });
+    return s;
+  }
+
+  function autoMake(c, text) {
+    if (/\[F#|(^|\n)\s*---\s*(\n|$)|\[Choice#/.test(text)) return text;
+    const keys = String(c.front || '').toLowerCase()
+      .split(/[^a-z0-9\u4e00-\u9fa5]+/).filter(w => w.length >= 3).slice(0, 3);
+    let n = 0;
+    keys.forEach(k => {
+      const re = new RegExp('(' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'i');
+      if (re.test(text)) text = text.replace(re, '[F#' + (++n) + '#$1]');
+    });
+    if (!n) {
+      // no English keyword in a Chinese definition: cloak the longest meaning phrase
+      const lines = text.split('\n');
+      for (let li = 0; li < lines.length && !n; li++) {
+        const cand = (lines[li].match(/[^\s，,；;。.（）()\[\]]{2,14}/g) || [])
+          .filter(x => /[\u4e00-\u9fa5]{2,}/.test(x) && !/[ˌˈ]/.test(x))
+          .sort((a, b) => b.length - a.length)[0];
+        if (cand) { lines[li] = lines[li].replace(cand, '[F#1#' + cand + ']'); n = 1; }
+      }
+      text = lines.join('\n');
+    }
+    return '---\n' + text;
+  }
+
+  function compile(c) {
+    let text = autoMake(c, c.back || '（此卡暂无内置释义：在 Kolb 的 AC 阶段写下你自己的理解）');
+    const note = rec(c.id).note;
+    if (note) text += '\n---\n我的理解：' + note;
+    const groups = new Set(), segs = [];
+    let hidden = false, buf = [], choice = null;
+    const flush = () => { if (buf.length) { segs.push({ kind:'text', html:buf.join('<br>'), hidden }); buf = []; } };
+    const flushChoice = () => {
+      if (!choice) return;
+      const params = (choice.raw.match(/^\[Choice#([^#]*)#/) || [])[1] || '';
+      const opts = choice.lines.map(l => {
+        const m = l.match(/^\s*([*+\-])\s+(.*)$/);
+        return m ? { ok:m[1] === '*' || m[1] === '+', text:m[2] } : null;
+      }).filter(Boolean);
+      let order = opts.map((o, i) => i);
+      if (!/fixed/.test(params)) order = shuffled(order);
+      segs.push({ kind:'choice', hidden, params, opts, order });
+      choice = null;
+    };
+    text.split('\n').forEach(line => {
+      if (/^\[Choice#/.test(line)) { flush(); choice = { raw:line, lines:[] }; return; }
+      if (choice) {
+        if (line.trim() === ']') { flushChoice(); return; }
+        choice.lines.push(line); choice.raw += '\n' + line; return;
+      }
+      if (/^\s*---\s*$/.test(line)) { flush(); hidden = true; return; }
+      buf.push(inlineMarkup(line, groups));
+    });
+    flush(); if (choice) flushChoice();
+    return { segs, groups };
+  }
+
+  /* ---------- study stage ---------- */
+  function renderBody() {
+    const box = $('mc2-card-body'); box.replaceChildren();
+    state.segs.forEach((seg, i) => {
+      const el = document.createElement('div');
+      el.className = 'mc2-seg' + (seg.kind === 'choice' ? ' mc2-choice' : '');
+      el.dataset.i = i;
+      if (state.revealed.has(i)) el.classList.add('shown'); else el.classList.add('masked');
+      if (seg.kind === 'choice') fillChoice(el, seg, i); else el.innerHTML = seg.html;
+      box.append(el);
+    });
+    box.querySelectorAll('.mc2-cloze').forEach(sp => {
+      if (state.groups.has(Number(sp.dataset.g))) sp.classList.add('shown');
+      sp.addEventListener('click', ev => { ev.stopPropagation(); revealGroup(Number(sp.dataset.g)); });
+    });
+    box.querySelectorAll('.mc2-opt').forEach(b => b.addEventListener('click', ev => {
+      ev.stopPropagation(); pickOption(b, Number(b.dataset.seg));
+    }));
+    box.querySelectorAll('a').forEach(a => a.addEventListener('click', ev => ev.stopPropagation()));
+  }
+
+  function fillChoice(el, seg, i) {
+    const title = document.createElement('p'); title.className = 'mc2-choice-title';
+    title.textContent = /multi/.test(seg.params) ? '多选题（可选多项）' : '单选题';
+    el.append(title);
+    seg.order.forEach(oi => {
+      const o = seg.opts[oi]; if (!o) return;
+      const b = document.createElement('button'); b.type = 'button';
+      b.className = 'mc2-opt'; b.dataset.seg = i; b.dataset.opt = oi;
+      b.textContent = o.text;
+      const picked = (state.choicePicked[i] || []).indexOf(oi) >= 0;
+      if (picked) b.classList.add(o.ok ? 'right' : 'wrong');
+      else if (state.choicePicked[i]) b.classList.add(o.ok ? 'missed' : 'dim');
+      el.append(b);
+    });
+    if (state.choicePicked[i]) {
+      const p = document.createElement('p'); p.className = 'mc2-choice-answer';
+      const ok = seg.opts.every((o, oi) => o.ok === ((state.choicePicked[i] || []).indexOf(oi) >= 0));
+      p.textContent = ok ? '回答正确' : '正确答案已标出（绿=应选）';
+      el.append(p);
+    }
+  }
+
+  function pickOption(b, si) {
+    const seg = state.segs[si]; if (!seg || seg.kind !== 'choice') return;
+    const oi = Number(b.dataset.opt);
+    let picked = state.choicePicked[si] || [];
+    if (/multi/.test(seg.params)) picked = picked.indexOf(oi) >= 0 ? picked : picked.concat([oi]);
+    else picked = [oi];
+    state.choicePicked[si] = picked;
+    renderBody(); maybeGrade();
+  }
+
+  function revealGroup(g) { state.groups.add(g); renderBody(); maybeGrade(); }
+  function revealAll() {
+    state.segs.forEach((s, i) => state.revealed.add(i));
+    state.allGroups.forEach(g => state.groups.add(g));
+    state.segs.forEach((s, i) => {
+      if (s.kind === 'choice' && !state.choicePicked[i])
+        state.choicePicked[i] = s.opts.map((o, oi) => o.ok ? oi : -1).filter(x => x >= 0);
+    });
+    renderBody(); maybeGrade();
+  }
+  function hideAnswer() {
+    state.revealed = new Set(); state.groups = new Set(); state.choicePicked = {};
+    $('mc-grade').hidden = true; $('mc-grade').replaceChildren();
+    renderBody(); updateHint();
+  }
+  function revealNext() {
+    if (!state.card) return;
+    const i = state.segs.findIndex((s, j) => !state.revealed.has(j));
+    if (i >= 0) { state.revealed.add(i); renderBody(); maybeGrade(); return; }
+    const rest = [...state.allGroups].filter(g => !state.groups.has(g)).sort((a, b) => a - b);
+    if (rest.length) { revealGroup(rest[0]); return; }
+    const c = state.segs.findIndex((s, j) => s.kind === 'choice' && !state.choicePicked[j]);
+    if (c >= 0) {
+      const s = state.segs[c];
+      state.choicePicked[c] = s.opts.map((o, oi) => o.ok ? oi : -1).filter(x => x >= 0);
+      renderBody(); maybeGrade(); return;
+    }
+    maybeGrade();
+  }
+  function complete() {
+    if (!state.card) return false;
+    return state.segs.every((s, i) => state.revealed.has(i))
+      && [...state.allGroups].every(g => state.groups.has(g))
+      && state.segs.every((s, i) => s.kind !== 'choice' || state.choicePicked[i]);
+  }
+  function updateHint() {
+    const h = $('mc2-hint');
+    if (!state.card) { h.textContent = '点击卡片显示答案'; return; }
+    if (complete()) h.textContent = '答案已全部显示 · 请选择下方的记忆反馈';
+    else if (state.segs.some((s, i) => !state.revealed.has(i))) h.textContent = '点击卡片显示更多（空格键）';
+    else h.textContent = '点击空白处依次显示挖空答案（空格键）';
+  }
+  function maybeGrade() { updateHint(); if (complete() && settings.feedback) showGrade(); }
+
+  function showGrade() {
+    const g = $('mc-grade'); g.hidden = false; g.replaceChildren();
+    const t = document.createElement('p');
+    t.textContent = '这次掌握得如何？按钮下方为下次复习间隔 · ' + (session.done + ' / ' + session.q.length + ' 已完成');
+    g.append(t);
+    const r = rec(state.card.id);
+    [['忘记', 0, label(0)], ['模糊', 1, label(INTS[r.stage] || 1)],
+     ['认识', 2, label(INTS[Math.min(INTS.length - 1, r.stage + 1)] || 1)]].forEach(([txt, v, iv]) => {
+      const b = document.createElement('button'); b.type = 'button';
+      b.className = 'mc-btn mc2-grade-btn mc2-g' + v;
+      b.innerHTML = '<strong></strong><small></small>';
+      b.querySelector('strong').textContent = txt;
+      b.querySelector('small').textContent = iv;
+      let timer = null, suppress = false;
+      b.addEventListener('click', () => { if (suppress) { suppress = false; return; } grade(v); });
+      // long-press a feedback button hides the answer (Markji), without grading
+      b.addEventListener('pointerdown', () => {
+        timer = setTimeout(() => { timer = null; suppress = true; hideAnswer(); }, 600);
+      });
+      ['pointerup', 'pointerleave', 'pointercancel'].forEach(e =>
+        b.addEventListener(e, () => { if (timer) { clearTimeout(timer); timer = null; } }));
+      g.append(b);
+    });
+  }
+
+  function grade(g) {
+    const c = state.card; if (!c) return;
+    const r = rec(c.id);
+    if (g === 0) { r.stage = 0; r.lapses++; r.due = Date.now() + 10 * 60000; }
+    else { r.stage = Math.min(INTS.length - 1, r.stage + (g === 2 ? 1 : 0)); r.due = Date.now() + (INTS[r.stage] || 1) * DAY; }
+    r.reps++; r.last = Date.now(); save();
+    hist.push({ id:c.id, t:Date.now(), g, stage:r.stage, due:r.due }); saveHist();
+    $('mc-grade').hidden = true; $('mc-grade').replaceChildren();
+    session.done++;
+    renderProgress(); renderQueue(); renderStats(); renderHistory(c.id);
+    renderCurves(); renderCalendar(); renderRetention();
+    nextCard();
+  }
+
+  /* ---------- session / navigation ---------- */
   function queue() {
     const now = Date.now();
-    const due = all.filter(c => (progress[c.id]?.due || 0) <= now && progress[c.id]?.reps > 0);
-    const fresh = all.filter(c => !progress[c.id] || !progress[c.id].reps);
+    const live = all.filter(c => !progress[c.id]?.known && !progress[c.id]?.paused);
+    const due = live.filter(c => (progress[c.id]?.due || 0) <= now && progress[c.id]?.reps > 0);
+    const fresh = live.filter(c => !progress[c.id] || !progress[c.id].reps);
     const quiz = shuffled(D.brainCards).slice(0, 3).map(c => byId[c.id]).filter(Boolean);
     return shuffled(due).concat(shuffled(fresh).slice(0, 10), quiz)
       .filter((c, i, a) => c && a.findIndex(x => x.id === c.id) === i).slice(0, 20);
   }
-
-  function renderQueue() {
-    const q = queue(), box = $('mc-queue');
-    $('mc-queue-info').textContent = '到期 ' + q.filter(c => progress[c.id]?.reps > 0).length +
-      ' 张 · 新卡 ' + q.filter(c => !progress[c.id]?.reps).length + ' 张 · 含 sl-brain 随机抽查';
-    box.replaceChildren();
-    q.slice(0, 12).forEach(c => {
-      const b = document.createElement('button');
-      b.type = 'button'; b.className = 'entry-card mc-queue-item';
-      b.dataset.id = c.id;
-      b.innerHTML = '<span class="entry-tag"></span><strong></strong><small></small>';
-      b.querySelector('.entry-tag').textContent = c.kind === 'word' ? 'word' : 'sl-brain';
-      b.querySelector('strong').textContent = c.front;
-      b.querySelector('small').textContent = progress[c.id]?.reps
-        ? ('第 ' + (progress[c.id].stage + 1) + ' 阶 · ' + fmtDue(progress[c.id].due)) : '新卡';
-      b.addEventListener('click', () => openCard(c.id));
-      box.append(b);
-    });
-    renderStats();
+  function renderProgress() {
+    const total = session.q.length || 1;
+    const pct = Math.min(100, Math.round(session.done / total * 100));
+    $('mc2-progress-fill').style.width = pct + '%';
+    $('mc2-progress-text').textContent = '今日待学 ' + Math.max(0, total - session.done) + ' 张 · 已完成 ' + session.done + '/' + total + ' · ' + pct + '%';
   }
-
-  function renderStats() {
-    const seen = all.filter(c => progress[c.id]?.reps > 0);
-    const due = seen.filter(c => progress[c.id].due <= Date.now()).length;
-    $('mc-stats').textContent = '总卡 ' + all.length + '（单词 ' + D.words.length +
-      ' / 知识卡 ' + D.brainCards.length + '）· 已学 ' + seen.length +
-      ' · 今日到期 ' + due + ' · 平均阶段 ' +
-      (seen.length ? (seen.reduce((s,c) => s + progress[c.id].stage, 0) / seen.length).toFixed(1) : '0');
-  }
-
-  function grade(id, g) {  // 0 Again, 1 Hard, 2 Good, 3 Easy
-    const r = rec(id), ints = D.intervals;
-    if (g === 0) { r.stage = 0; r.lapses++; r.due = Date.now() + 10*60000; }
-    else {
-      r.stage = Math.min(ints.length - 1, r.stage + (g === 3 ? 2 : g === 2 ? 1 : 0));
-      r.due = Date.now() + (ints[r.stage] || 1) * DAY;
+  function openCard(id, fromSession) {
+    const c = byId[id]; if (!c) return;
+    if (!fromSession) {
+      session.stack.push(state.card ? state.card.id : null);
+      session.q.splice(session.i, 0, c);
     }
-    r.reps++; r.last = Date.now(); save();
-    $('mc-grade').hidden = true;
-    $('mc-stage-hint').textContent = '已排入 ' + fmtDue(r.due) + '，继续下一张。';
-    renderQueue();
+    const built = compile(c);
+    state = { card:c, segs:built.segs, groups:new Set(), allGroups:built.groups,
+              revealed:new Set(), choicePicked:{} };
+    $('mc2-card-tag').textContent = c.kind === 'word' ? 'word · 单词卡' : 'sl-brain · 知识卡';
+    $('mc2-card-front').textContent = c.front || '（无卡面）';
+    $('mc2-card-pos').textContent = (session.i + 1) + '/' + session.q.length;
+    $('mc-grade').hidden = true; $('mc-grade').replaceChildren();
+    renderBody(); updateHint(); renderToolbar(); buildKolb(c); renderHistory(c.id);
+    switchView('study');
+    $('mc2-stage').scrollIntoView({ behavior:'smooth', block:'start' });
+  }
+  function nextCard() {
+    if (state.card) session.stack.push(state.card.id);
+    session.i++;
+    if (session.i >= session.q.length) {
+      state = { card:null, segs:[], groups:new Set(), allGroups:new Set(), revealed:new Set(), choicePicked:{} };
+      $('mc2-card-front').textContent = '今天的学习规划已全部完成';
+      $('mc2-card-body').replaceChildren(); $('mc2-card-pos').textContent = session.q.length + '/' + session.q.length;
+      $('mc2-card-tag').textContent = '完成';
+      $('mc2-hint').textContent = '可在「牌库」里点选任意卡片继续，或到「统计」查看遗忘曲线';
+      $('mc-steps').replaceChildren(); $('mc2-toolbar').replaceChildren();
+      return;
+    }
+    openCard(session.q[session.i].id, true);
+  }
+  function prevCard() {
+    const id = session.stack.pop();
+    if (!id) return;
+    if (session.i > 0) session.i--;
+    session.i = Math.max(0, Math.min(session.i, Math.max(0, session.q.length - 1)));
+    openCard(id, true);
+  }
+  function markKnown() {
+    if (!state.card) return;
+    const r = rec(state.card.id); r.known = 1; r.paused = 0; save();
+    hist.push({ id:state.card.id, t:Date.now(), g:4, stage:r.stage, due:0 }); saveHist();
+    renderQueue(); renderStats(); nextCard();
+  }
+  function togglePause() {
+    if (!state.card) return;
+    const r = rec(state.card.id); r.paused = r.paused ? 0 : 1; save();
+    $('mc-stage-hint').textContent = r.paused ? '此卡已暂停复习。' : '已恢复复习。';
+    renderQueue(); nextCard();
   }
 
+  /* ---------- study toolbar (Markji 6.1 learning bottom bar) ---------- */
+  function renderToolbar() {
+    const box = $('mc2-toolbar'); box.replaceChildren();
+    const cur = state.card ? rec(state.card.id) : null;
+    const add = (txt, fn, on) => {
+      const b = document.createElement('button'); b.type = 'button';
+      b.className = 'mc-btn mc2-tool' + (on ? ' on' : ''); b.textContent = txt;
+      b.addEventListener('click', ev => { ev.stopPropagation(); fn(); }); box.append(b);
+    };
+    add('← 返回上一张', prevCard);
+    add('隐藏答案', hideAnswer);
+    if (settings.pad) add('手写板', togglePad);
+    if (settings.known) add('标记熟知', markKnown, !!cur?.known);
+    if (settings.pause) add('暂停复习', togglePause, !!cur?.paused);
+    if (settings.feedback) add('卡片反馈', () => { if (complete()) showGrade(); else revealAll(); });
+  }
+  function togglePad() {
+    const old = $('mc2-pad');
+    if (old) { old.remove(); return; }
+    const box = document.createElement('div'); box.className = 'mc2-pad'; box.id = 'mc2-pad';
+    const cv = document.createElement('canvas'); cv.width = 900; cv.height = 220;
+    const bar = document.createElement('div'); bar.className = 'mc2-pad-bar';
+    const tip = document.createElement('span'); tip.textContent = '手写检验记忆：按住拖动书写';
+    const clr = document.createElement('button'); clr.type = 'button'; clr.className = 'mc-btn'; clr.textContent = '清除';
+    bar.append(tip, clr); box.append(cv, bar);
+    $('mc2-toolbar').after(box);
+    const ctx = cv.getContext('2d'); ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.strokeStyle = '#47597b';
+    let drawing = false;
+    const pos = e => { const r = cv.getBoundingClientRect();
+      return { x:(e.clientX - r.left) * cv.width / r.width, y:(e.clientY - r.top) * cv.height / r.height }; };
+    cv.addEventListener('pointerdown', e => { drawing = true; const p = pos(e); ctx.beginPath(); ctx.moveTo(p.x, p.y); cv.setPointerCapture(e.pointerId); });
+    cv.addEventListener('pointermove', e => { if (!drawing) return; const p = pos(e); ctx.lineTo(p.x, p.y); ctx.stroke(); });
+    ['pointerup', 'pointercancel'].forEach(t => cv.addEventListener(t, () => { drawing = false; }));
+    clr.addEventListener('click', () => ctx.clearRect(0, 0, cv.width, cv.height));
+  }
+
+  /* ---------- Kolb four stages (kept, now optional) ---------- */
   const STEPS = [
     { key:'CE', name:'具体经验', prompt:'先看卡面，凭第一反应回想：词义 / 这张知识卡的要点是什么？', action:'我回想过了' },
     { key:'RO', name:'反思观察', prompt:'翻面对照，写下你漏掉或记错的地方。', action:'完成对照' },
     { key:'AC', name:'抽象概念化', prompt:'用一句话归纳成你自己的规则、例句或可用场景。', action:'写下规律' },
     { key:'AE', name:'主动实验', prompt:'说出你会怎么用这个词 / 这张卡（造句、应用到某个项目或场景）。', action:'完成应用' }
   ];
-
-  function openCard(id) {
-    const c = byId[id]; if (!c) return;
-    $('mc-card-tag').textContent = c.kind === 'word' ? 'word' : 'sl-brain 抽查';
-    $('mc-card-front').textContent = c.front;
-    $('mc-card-back').textContent = c.back || '（单词卡无内置释义：在 AC 阶段写下你自己的理解，作为翻面内容）';
-    $('mc-card-back').hidden = true;
-    $('mc-grade').hidden = true;
+  function buildKolb(c) {
     const steps = $('mc-steps'); steps.replaceChildren();
-    $('mc-stage-hint').textContent = 'Kolb 四阶段：CE → RO → AC → AE，完成后自评排入记忆曲线。';
+    $('mc-stage-hint').textContent = 'Kolb 四阶段：CE → RO → AC → AE，完成后自动展开答案并进入反馈。';
     STEPS.forEach((s, i) => {
-      const box = document.createElement('div');
-      box.className = 'mc-step'; box.dataset.step = i;
+      const box = document.createElement('div'); box.className = 'mc-step'; box.dataset.step = i;
       const h = document.createElement('h3'); h.textContent = s.key + ' · ' + s.name;
       const p = document.createElement('p'); p.textContent = s.prompt;
       const ta = document.createElement('textarea'); ta.className = 'mc-textarea'; ta.rows = 2;
       ta.placeholder = i === 0 ? '（可不写，先想）' : '写下这一阶段的产出';
-      const b = document.createElement('button'); b.type='button'; b.className='mc-btn'; b.textContent = s.action;
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'mc-btn'; b.textContent = s.action;
       b.addEventListener('click', () => {
-        if (s.key === 'CE' || s.key === 'RO') $('mc-card-back').hidden = false;
+        if (s.key === 'CE' || s.key === 'RO') revealNext();
         if (s.key === 'AC' && ta.value.trim()) {
-          const r = rec(c.id); r.note = ta.value.trim(); save();
-          if (c.kind === 'word') $('mc-card-back').textContent =
-            (c.back ? c.back + '\n\n' : '') + '我的理解：' + r.note;
+          rec(c.id).note = ta.value.trim(); save();
+          const built = compile(c); state.segs = built.segs; state.allGroups = built.groups; renderBody();
         }
         box.classList.add('done'); b.disabled = true; ta.disabled = true;
-        if (i === STEPS.length - 1) showGrade(c.id);
-        else steps.children[i+1]?.classList.add('active');
+        if (i === STEPS.length - 1) revealAll();
+        else steps.children[i + 1]?.classList.add('active');
       });
       box.append(h, p, ta, b);
       if (i === 0) box.classList.add('active');
       steps.append(box);
     });
-    $('mc-card').scrollIntoView({ behavior:'smooth', block:'center' });
   }
 
-  function showGrade(id) {
-    const g = $('mc-grade'); g.hidden = false; g.replaceChildren();
-    const t = document.createElement('p'); t.textContent = '反馈循环：这次掌握得如何？（决定下次复习间隔）';
-    g.append(t);
-    [['Again',0],['Hard',1],['Good',2],['Easy',3]].forEach(([label,val]) => {
-      const b = document.createElement('button'); b.type='button'; b.className='mc-btn'; b.textContent = label;
-      b.addEventListener('click', () => grade(id, val)); g.append(b);
+  /* ---------- library / queue / quiz / history ---------- */
+  function renderQueue() {
+    const q = queue(), box = $('mc-queue');
+    $('mc-queue-info').textContent = '到期 ' + q.filter(c => progress[c.id]?.reps > 0).length +
+      ' 张 · 新卡 ' + q.filter(c => !progress[c.id]?.reps).length + ' 张 · 含 sl-brain 随机抽查（熟知 / 暂停复习的卡片已移出）';
+    box.replaceChildren();
+    q.slice(0, 12).forEach(c => {
+      const r = progress[c.id] || {};
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'entry-card mc-queue-item'; b.dataset.id = c.id;
+      b.innerHTML = '<span class="entry-tag"></span><strong></strong><small></small>';
+      b.querySelector('.entry-tag').textContent = c.kind === 'word' ? 'word' : 'sl-brain';
+      b.querySelector('strong').textContent = c.front;
+      b.querySelector('small').textContent = r.known ? '已标熟知' : r.paused ? '暂停复习'
+        : (r.reps ? '第 ' + (r.stage + 1) + ' 阶 · ' + fmtDue(r.due) : '新卡');
+      b.addEventListener('click', () => openCard(c.id));
+      box.append(b);
     });
+    renderStats();
   }
+  function renderStats() {
+    const seen = all.filter(c => progress[c.id]?.reps > 0);
+    const due = seen.filter(c => progress[c.id].due <= Date.now()).length;
+    const known = all.filter(c => progress[c.id]?.known).length;
+    const paused = all.filter(c => progress[c.id]?.paused).length;
+    const today = dayKey(Date.now());
+    const todayDone = new Set(hist.filter(h => dayKey(h.t) === today && h.g < 4).map(h => h.id)).size;
+    $('mc-stats').textContent = '总卡 ' + all.length + '（单词 ' + D.words.length +
+      ' / 知识卡 ' + D.brainCards.length + '）· 已学 ' + seen.length +
+      ' · 今日到期 ' + due + ' · 平均阶段 ' +
+      (seen.length ? (seen.reduce((s, c) => s + progress[c.id].stage, 0) / seen.length).toFixed(1) : '0') +
+      ' · 今日已反馈 ' + todayDone + ' · 熟知 ' + known + ' · 暂停 ' + paused +
+      ' · 累计反馈 ' + hist.filter(h => h.g < 4).length;
+  }
+  function renderHistory(id) {
+    const box = $('mc2-history'); if (!box) return;
+    const c = byId[id]; if (!c) { box.textContent = '（未选卡片）'; return; }
+    const rows = hist.filter(h => h.id === id).slice(-12).reverse();
+    const r = progress[id] || {};
+    let html = '<p class="mc2-history-head">' + esc(c.front) + ' · 复习 ' + (r.reps || 0) +
+      ' 次 · 遗忘 ' + (r.lapses || 0) + ' 次 · 阶段 ' + ((r.stage || 0) + 1) +
+      (r.note ? ' · 笔记：' + esc(r.note) : '') + '</p>';
+    html += rows.length ? '<ul>' + rows.map(h =>
+      '<li>' + new Date(h.t).toLocaleString() + ' · ' +
+      (h.g === 4 ? '标记熟知' : h.g === 0 ? '忘记' : h.g === 1 ? '模糊' : h.g === 2 ? '认识' : 'Easy') +
+      ' · 阶段 ' + (h.stage + 1) + '</li>').join('') + '</ul>'
+      : '<p class="mc2-empty">暂无反馈记录，先在复习页给这张卡一个反馈。</p>';
+    box.innerHTML = html;
+  }
+
+  /* ---------- stats: curves, retention, calendar, settings ---------- */
+  function renderCurves() {
+    const box = $('mc2-curves'); if (!box) return;
+    const days = [], now = new Date(); now.setHours(0, 0, 0, 0);
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * DAY), k = dayKey(d.getTime());
+      const hs = hist.filter(h => h.g < 4 && dayKey(h.t) === k);
+      days.push({ k, n:hs.length, bad:hs.filter(h => h.g === 0).length,
+                  hard:hs.filter(h => h.g === 1).length });
+    }
+    const withData = days.filter(d => d.n > 0);
+    if (!withData.length) { box.innerHTML = '<p class="mc2-empty">暂无反馈数据；完成几次反馈后自动生成遗忘曲线与难度曲线。</p>'; return; }
+    const W = 640, H = 150, P = 24;
+    const line = (key, color) => {
+      const pts = days.map((d, i) => {
+        const x = P + i * (W - 2 * P) / 13;
+        const v = d.n ? (d[key] / d.n) * 100 : 0;
+        return [x, H - P - v / 100 * (H - 2 * P)];
+      });
+      return '<polyline fill="none" stroke="' + color + '" stroke-width="2" points="' +
+        pts.map(p => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ') + '"/>' +
+        pts.filter((p, i) => days[i].n).map(p =>
+          '<circle cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="2.5" fill="' + color + '"/>').join('');
+    };
+    box.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="mc2-svg" role="img" aria-label="近 14 天反馈曲线">' +
+      '<line x1="' + P + '" y1="' + (H - P) + '" x2="' + (W - P) + '" y2="' + (H - P) + '" stroke="var(--line)"/>' +
+      '<line x1="' + P + '" y1="' + P + '" x2="' + P + '" y2="' + (H - P) + '" stroke="var(--line)"/>' +
+      line('bad', 'var(--red)') + line('hard', 'var(--orange)') +
+      '</svg><p class="mc2-legend"><span class="mc2-dot mc2-dot-red"></span>忘记占比（遗忘曲线）' +
+      '<span class="mc2-dot mc2-dot-orange"></span>模糊占比（难度曲线） · 共 ' +
+      withData.reduce((s, d) => s + d.n, 0) + ' 次反馈 · 横轴近 14 天，纵轴 0-100%</p>';
+  }
+  function renderRetention() {
+    const box = $('mc2-retention'); if (!box) return;
+    const counts = INTS.map((v, i) => all.filter(c => progress[c.id]?.reps > 0 && progress[c.id].stage === i).length);
+    const max = Math.max(1, ...counts);
+    box.innerHTML = counts.map((n, i) =>
+      '<div class="mc2-bar-row"><span>第 ' + (i + 1) + ' 阶 <small>' + label(INTS[i]) + '</small></span>' +
+      '<i style="width:' + (n / max * 100).toFixed(1) + '%"></i><b>' + n + '</b></div>').join('');
+  }
+  function renderCalendar() {
+    const box = $('mc2-calendar'); if (!box) return;
+    const now = new Date(); now.setHours(0, 0, 0, 0);
+    let cells = '';
+    for (let i = 34; i >= 0; i--) {
+      const t = now.getTime() - i * DAY, k = dayKey(t);
+      const n = hist.filter(h => dayKey(h.t) === k).length;
+      cells += '<span class="mc2-day' + (n ? ' on' : '') + '" title="' + k + ' · ' + n +
+        ' 次反馈">' + new Date(t).getDate() + '</span>';
+    }
+    box.innerHTML = cells + '<p class="mc2-empty">近 35 天 · 高亮格为有反馈记录的日子</p>';
+  }
+  function renderSettings() {
+    const box = $('mc2-settings'); if (!box) return; box.replaceChildren();
+    [['feedback', '卡片反馈'], ['pad', '手写板'], ['known', '标记熟知'], ['pause', '暂停复习']].forEach(([k, txt]) => {
+      const lab = document.createElement('label'); lab.className = 'mc2-setting';
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!settings[k];
+      cb.addEventListener('change', () => { settings[k] = cb.checked; saveSettings(); renderToolbar(); });
+      lab.append(cb, document.createTextNode(txt)); box.append(lab);
+    });
+    const p = document.createElement('p'); p.className = 'mc2-empty';
+    p.textContent = '固定显示：返回上一张、隐藏答案；快捷键：空格=显示答案，A=查看答案，H=隐藏答案，1/2/3=忘记/模糊/认识，←=上一张。';
+    box.append(p);
+  }
+
+  /* ---------- views, keys, legacy blocks ---------- */
+  function switchView(v) {
+    ['study', 'library', 'stats'].forEach(x => { $('mc2-view-' + x).hidden = x !== v; });
+    document.querySelectorAll('.mc2-tab').forEach(b => {
+      const on = b.dataset.view === v;
+      b.classList.toggle('active', on); b.setAttribute('aria-selected', String(on));
+    });
+    if (v === 'stats') { renderStats(); renderCurves(); renderRetention(); renderCalendar(); renderSettings(); }
+    if (v === 'library') { renderQueue(); renderHistory(state.card?.id); }
+  }
+  document.querySelectorAll('.mc2-tab').forEach(b =>
+    b.addEventListener('click', () => switchView(b.dataset.view)));
+
+  $('mc2-card').addEventListener('click', revealNext);
+  $('mc2-show-all').addEventListener('click', revealAll);
+  document.addEventListener('keydown', e => {
+    const tag = (e.target && e.target.tagName || '').toLowerCase();
+    if (tag === 'textarea' || tag === 'input' || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); revealNext(); }
+    else if (e.key === 'a' || e.key === 'A') revealAll();
+    else if (e.key === 'h' || e.key === 'H') hideAnswer();
+    else if (e.key === 'ArrowLeft') prevCard();
+    else if (['1', '2', '3'].indexOf(e.key) >= 0 && !$('mc-grade').hidden) grade(Number(e.key) - 1);
+  });
 
   $('mc-test-start').addEventListener('click', () => {
     const box = $('mc-test'); box.replaceChildren();
-    const picks = shuffled(all).slice(0, 5);
-    picks.forEach((c, i) => {
+    shuffled(all).slice(0, 5).forEach((c, i) => {
       const row = document.createElement('div'); row.className = 'mc-test-row';
-      const label = document.createElement('span'); label.textContent = (i+1) + '. ' + c.front;
-      row.append(label);
-      [['记得',2],['模糊',1],['忘了',0]].forEach(([txt,v]) => {
-        const b = document.createElement('button'); b.type='button'; b.className='mc-btn'; b.textContent = txt;
+      const lab = document.createElement('span'); lab.textContent = (i + 1) + '. ' + c.front;
+      row.append(lab);
+      [['记得', 2], ['模糊', 1], ['忘了', 0]].forEach(([txt, v]) => {
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'mc-btn'; b.textContent = txt;
         b.addEventListener('click', () => {
           const r = rec(c.id);
-          r.reps = (r.reps||0) + 1; r.last = Date.now();
-          if (v === 0) { r.stage=0; r.lapses++; r.due = Date.now()+10*60000; }
-          else { r.stage = Math.min(D.intervals.length-1, r.stage + (v===2?1:0)); r.due = Date.now() + (D.intervals[r.stage]||1)*DAY; }
-          save(); row.querySelectorAll('button').forEach(x => x.disabled = true);
-          row.classList.add('answered'); renderQueue();
+          r.reps = (r.reps || 0) + 1; r.last = Date.now();
+          if (v === 0) { r.stage = 0; r.lapses++; r.due = Date.now() + 10 * 60000; }
+          else { r.stage = Math.min(INTS.length - 1, r.stage + (v === 2 ? 1 : 0)); r.due = Date.now() + (INTS[r.stage] || 1) * DAY; }
+          save();
+          hist.push({ id:c.id, t:Date.now(), g:v, stage:r.stage, due:r.due }); saveHist();
+          row.querySelectorAll('button').forEach(x => x.disabled = true);
+          row.classList.add('answered'); renderQueue(); renderStats(); renderHistory(c.id);
         });
         row.append(b);
       });
@@ -320,20 +789,27 @@ JS = r"""/* Kolb's Learning Cycle (CE/RO/AC/AE) x Ebbinghaus forgetting curve.
     });
   });
 
-  const today = new Date().toISOString().slice(0,10);
-  $('mc-compress').value = (JSON.parse(localStorage.getItem(CKEY) || '{}'))[today] || '';
+  const today = new Date().toISOString().slice(0, 10);
+  $('mc-compress').value = (load(CKEY, {}))[today] || '';
   $('mc-compress-save').addEventListener('click', () => {
-    const o = JSON.parse(localStorage.getItem(CKEY) || '{}');
-    o[today] = $('mc-compress').value.trim();
+    const o = load(CKEY, {}); o[today] = $('mc-compress').value.trim();
     localStorage.setItem(CKEY, JSON.stringify(o));
     $('mc-compress-status').textContent = '已保存今日压缩卡；反馈循环完成。';
   });
   $('mc-reset').addEventListener('click', () => {
-    if (!confirm('清空全部复习进度？')) return;
-    progress = {}; save(); renderQueue();
+    if (!confirm('清空全部复习进度与记忆历史？')) return;
+    progress = {}; hist = []; save(); saveHist();
+    session = { q:queue(), i:0, done:0, stack:[] };
+    renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention(); renderCalendar();
+    if (session.q.length) openCard(session.q[0].id, true);
   });
-  $('mc-generated').textContent = '生成于 ' + (D.generatedAt || '').slice(0,16).replace('T',' ');
-  renderQueue();
+  $('mc-generated').textContent = '生成于 ' + (D.generatedAt || '').slice(0, 16).replace('T', ' ');
+  $('mc2-date').textContent = new Date().toLocaleDateString('zh-CN', { month:'long', day:'numeric', weekday:'long' });
+
+  session.q = queue();
+  renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention();
+  renderCalendar(); renderSettings(); renderToolbar();
+  if (session.q.length) openCard(session.q[0].id, true);
 })();
 """
 
