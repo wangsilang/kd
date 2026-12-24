@@ -3,7 +3,7 @@ setlocal
 
 REM Build the local memory-card page (no flomo push, no log deletion).
 REM Words come from D:\Daily\kd_*.txt; sl-brain knowledge cards are pulled
-REM from http://brain.localhost/api/call for random quizzes.
+REM by a direct in-process gateway API call (no listening web service).
 
 set "LOG_DIR=D:\Daily"
 set "PY=C:\Users\sealongwang\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
