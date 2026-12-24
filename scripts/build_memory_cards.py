@@ -187,8 +187,10 @@ HTML = """<!doctype html>
       <div class="mc2-card-front" id="mc2-card-front">（未选卡片）</div>
       <div class="mc2-card-body" id="mc2-card-body"></div>
     </div>
-    <p class="mc2-hint" id="mc2-hint">点击卡片显示答案</p>
-    <button type="button" class="mc-btn mc2-show-all" id="mc2-show-all">查看答案</button>
+    <div class="mc2-hint-row">
+      <p class="mc2-hint" id="mc2-hint">点击卡片显示答案</p>
+      <button type="button" class="mc2-show-all" id="mc2-show-all">查看答案</button>
+    </div>
   </div>
   <div id="mc-grade" class="mc-grade mc2-grade" hidden></div>
   <div class="mc2-toolbar" id="mc2-toolbar"></div>
@@ -198,10 +200,10 @@ HTML = """<!doctype html>
     <div id="mc-steps" class="mc-steps"></div>
   </details>
 
-  <section class="entry-section"><div class="section-title-row"><div><h2>今日压缩卡</h2><p>用一句话写下今天最值得带走的规律，写完即完成反馈循环。</p></div></div>
+  <details class="mc2-fold mc2-fold-input"><summary>今日压缩卡 <small>用一句话写下今天最值得带走的规律，写完即完成反馈循环</small></summary>
     <textarea id="mc-compress" class="mc-textarea" rows="3" placeholder="例如：Kolb 的 AC 阶段才是把单词变成自己规则的一步"></textarea>
     <button type="button" id="mc-compress-save" class="mc-btn">保存压缩卡</button>
-    <p id="mc-compress-status" class="mc-status" role="status" aria-live="polite"></p></section>
+    <p id="mc-compress-status" class="mc-status" role="status" aria-live="polite"></p></details>
 </section>
 
 <section class="mc2-view" id="mc2-view-library" hidden>
@@ -356,12 +358,16 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   /* ---------- study stage ---------- */
   function renderBody() {
     const box = $('mc2-card-body'); box.replaceChildren();
+    const firstMasked = state.segs.findIndex((s, j) => !state.revealed.has(j));
     state.segs.forEach((seg, i) => {
       const el = document.createElement('div');
       el.className = 'mc2-seg' + (seg.kind === 'choice' ? ' mc2-choice' : '');
       el.dataset.i = i;
-      if (state.revealed.has(i)) el.classList.add('shown'); else el.classList.add('masked');
-      if (seg.kind === 'choice') fillChoice(el, seg, i); else el.innerHTML = seg.html;
+      if (state.revealed.has(i)) el.classList.add('shown');
+      else { el.classList.add('masked'); if (i === firstMasked) el.classList.add('next'); }
+      const inner = document.createElement('div'); inner.className = 'mc2-seg-inner';
+      if (seg.kind === 'choice') fillChoice(inner, seg, i); else inner.innerHTML = seg.html;
+      el.append(inner);
       box.append(el);
     });
     box.querySelectorAll('.mc2-cloze').forEach(sp => {
