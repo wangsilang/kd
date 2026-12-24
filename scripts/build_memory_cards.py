@@ -18,8 +18,10 @@ reveal, three feedback buttons with next intervals, study toolbar, memory
 history, curves, retention and calendar.
 eg (English examples) and bi (bilingual pairs) come from the kd cache eg.au /
 eg.bi fields, capped at RICH_BUDGET recent cards to bound the data file.
-Use --shell-only to refresh html/js/css; --data-only to recollect word cards
-with examples while keeping the existing sl-brain cards.
+sl-brain cards keep structured claim / evidence / links / sources / metaShort
+fields from card_get(body) and card_list meta, so they are first-class cards.
+Use --shell-only to refresh html/js/css; --data-only to recollect word cards and
+refresh sl-brain cards (--keep-brain keeps the old snapshot).
 """
 from __future__ import annotations
 
@@ -127,7 +129,35 @@ def plain(text: str, limit: int = 320) -> str:
     return t[:limit] + ("…" if len(t) > limit else "")
 
 
+def sections(body: str) -> dict:
+    """Keep the structure of a sl-brain card: conclusion / evidence / links / sources."""
+    out = {"claim": "", "evidence": "", "links": [], "sources": ""}
+    cur = None
+    for line in body.splitlines():
+        if line.startswith("## "):
+            h = line[3:].strip()
+            cur = ("evidence" if h == "证据" else "links" if h in ("关联", "产出知识卡")
+                   else "sources" if h == "来源" else None)
+            continue
+        if re.match(r"^>\s*\[!", line):   # callout header, not the conclusion
+            continue
+        m = re.match(r"^>\s*(.+)$", line)
+        if m and not out["claim"]:
+            out["claim"] = m.group(1).strip()
+        if cur == "evidence" and line.strip().startswith("- "):
+            out["evidence"] += line.strip()[2:].strip() + "\n"
+        elif cur == "links":
+            out["links"].extend(re.findall(r"\[\[(.*?)\]\]", line))
+        elif cur == "sources" and line.strip():
+            out["sources"] += line.strip().lstrip("- ").strip("`") + "\n"
+    out["evidence"] = re.sub(r"\[\[(.*?)\]\]", r"\1", out["evidence"]).strip()[:500]
+    out["sources"] = out["sources"].strip()[:240]
+    out["links"] = out["links"][:4]
+    return out
+
+
 def collect_brain_cards(limit: int = 40) -> list[dict]:
+    """sl-brain cards are first-class cards: conclusion + evidence/links/sources/meta."""
     try:
         listing = brain_call("card_list", {"limit": limit})
     except Exception as e:
@@ -138,17 +168,34 @@ def collect_brain_cards(limit: int = 40) -> list[dict]:
     for c in cards[:limit]:
         cid = c.get("id") or ""
         front = c.get("aspect") or c.get("title") or cid
-        back = ""
+        body, back = "", ""
         try:
             got = brain_call("card_get", {"id": cid})
-            back = plain((got.get("body") or "")) or plain(str(got.get("meta") or ""))
+            body = got.get("body") or ""
+            back = plain(body) or plain(str(got.get("meta") or ""))
         except Exception:
             pass
         if not back:
             back = "（此卡仅有标题：请回到 sl-brain 查看正文）"
+        sec = sections(body)
+        parts = []
+        for label, key in (("类型", "type"), ("立场", "stance"), ("置信", "confidence"),
+                           ("半衰期", "half_life_days"), ("更新", "updated"), ("标签", "key")):
+            v = c.get(key)
+            if v:
+                parts.append(label + " " + str(v)[:60])
+        links = []
+        for ref in sec["links"]:
+            m = re.search(r"[kse]-[0-9a-f]{8,}", ref)
+            links.append("[Card#ID/%s#%s]" % (m.group(0) if m else "ref", ref[:60]))
+        claim = sec["claim"] or back
+        if claim == front:
+            claim = back
         out.append({"id": "b:" + cid, "kind": "brain", "front": front,
                     "back": back, "title": c.get("title") or front,
-                    "tags": c.get("key") or ""})
+                    "tags": c.get("key") or "", "claim": claim,
+                    "evidence": sec["evidence"], "links": links,
+                    "sources": sec["sources"], "metaShort": " · ".join(parts)})
     return out
 
 
@@ -161,7 +208,9 @@ def main() -> int:
     ap.add_argument("--shell-only", action="store_true",
                     help="rewrite only the html/js/css shell from embedded templates (keep data file)")
     ap.add_argument("--data-only", action="store_true",
-                    help="recollect word cards with example sentences; keep sl-brain cards from existing data")
+                    help="recollect word cards with example sentences and refresh sl-brain cards")
+    ap.add_argument("--keep-brain", action="store_true",
+                    help="with --data-only, keep the existing sl-brain card snapshot")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -175,7 +224,10 @@ def main() -> int:
                 old = json.loads(data_path.read_text(encoding="utf-8")[len("window.MC_DATA = "):].strip().rstrip(";"))
             except Exception as e:
                 print("old data unreadable:", e)
-        data = {"words": words, "brainCards": old.get("brainCards") or [],
+        brain = collect_brain_cards(args.brain_limit) if not args.keep_brain else []
+        if not brain:
+            brain = old.get("brainCards") or []
+        data = {"words": words, "brainCards": brain,
                 "intervals": old.get("intervals") or [0, 1, 2, 4, 7, 15, 30],
                 "generatedAt": __import__("datetime").datetime.now().isoformat(timespec="seconds")}
         data_path.write_text("window.MC_DATA = " + json.dumps(data, ensure_ascii=False, indent=1) + ";\n",
@@ -224,7 +276,7 @@ HTML = """<!doctype html>
 </head><body class="page mc2-page">
 <header class="mc2-top">
   <div class="mc2-top-row">
-    <div><h1>记忆卡片</h1><p>Kolb 四阶段 × 记忆曲线 · 答案线 / 挖空 / 选择题 / 认识·模糊·忘记</p></div>
+    <div><h1>记忆卡片</h1><p>单词卡 + sl-brain 知识卡 · Kolb 四阶段 × 记忆曲线 · 答案线 / 挖空 / 认识·模糊·忘记</p></div>
     <div class="mc2-date" id="mc2-date"></div>
   </div>
   <div class="mc2-progress"><div class="mc2-progress-bar"><i id="mc2-progress-fill"></i></div><span id="mc2-progress-text">今日待学 —</span></div>
@@ -325,7 +377,9 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
       ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w, eg:[], bi:[] }
       : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'',
           title:w.front, eg:w.eg||[], bi:w.bi||[] }),
-    D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title, eg:[], bi:[] })));
+    D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title,
+      eg:[], bi:[], claim:c.claim||'', evidence:c.evidence||'', links:c.links||[],
+      sources:c.sources||'', metaShort:c.metaShort||'' })));
   const byId = Object.fromEntries(all.map(c => [c.id, c]));
   const rec = id => progress[id] || (progress[id] = { stage:0, due:0, reps:0, lapses:0, last:0 });
   const shuffled = a => a.slice().sort(() => Math.random() - 0.5);
@@ -387,37 +441,58 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     return text.split('\n').map(l => inlineMarkup(l, groups)).join('<br>');
   }
   function injectCloze(text, front, groups) {
-    const keys = String(front || '').toLowerCase()
-      .split(/[^a-z0-9]+/).filter(w => w.length >= 3).sort((a, b) => b.length - a.length);
+    const f = String(front || '');
+    let keys = f.split(/[·\s,，/、|]+/).map(x => x.trim()).filter(Boolean)
+      .concat(f.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 3));
+    (f.match(/[\u4e00-\u9fa5]{2,}/g) || []).forEach(z => {
+      for (let n = Math.min(6, z.length); n >= 2; n--) keys.push(z.slice(0, n));
+    });
+    keys = keys.filter(w => w.length >= 2).sort((a, b) => b.length - a.length);
     for (const k of keys) {
       const re = new RegExp('(' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'i');
       if (re.test(text)) { groups.add(1); return text.replace(re, '[F#1#$1]'); }
     }
     return text;
   }
-  /* Two independent reveal frames: 1) English example, 2) Chinese + English translation.
-   * Data comes from the kd cache eg.bi / eg.au; missing items are labelled honestly. */
-  function compileFrames(c) {
-    const groups = new Set(), segs = [];
-    const ex = (c.eg || []).filter(Boolean), bi = (c.bi || []).filter(x => x && x[0]);
-    const isWord = c.kind === 'word';
-    let f1 = ex.slice(0, 2).join('\n');
-    if (f1) f1 = markupLines(injectCloze(f1, c.front, groups), groups);
-    if (!f1) f1 = isWord ? '<i>no direct mapping：缓存中无该词英文例句</i>'
-                         : markupLines(c.back || '（知识卡无正文）', groups);
-    segs.push({ kind:'text', frame:isWord ? '点击显示更多 · 英文例句' : '点击显示更多 · 知识卡要点',
-                html:f1, hidden:true });
-    let f2 = bi.slice(0, 2).map(x => x[0] + '\n' + (x[1] || '')).join('\n');
-    if (f2) f2 = markupLines(f2, groups);
-    else if (isWord) f2 = markupLines((ex[0] ? ex[0] + '\n' : '') +
-      (c.back || 'no direct mapping：无中英翻译与释义'), groups);
-    else f2 = '<i>no direct mapping：知识卡无中英翻译</i>';
-    segs.push({ kind:'text', frame:isWord ? '点击显示更多 · 中文和英文的翻译' : '点击显示更多 · 笔记与出处',
-                html:f2, hidden:true });
+  function noteFrame(c, segs, groups) {
     const note = rec(c.id).note;
     if (note) segs.push({ kind:'text', frame:'点击显示更多 · 我的理解',
                           html:markupLines(note, groups), hidden:true });
     return { segs, groups };
+  }
+  /* Word cards: 1) English example, 2) Chinese + English translation.
+   * Data comes from the kd cache eg.bi / eg.au; missing items are labelled honestly. */
+  function compileFrames(c) {
+    if (c.kind !== 'word') return compileBrainFrames(c);
+    const groups = new Set(), segs = [];
+    const ex = (c.eg || []).filter(Boolean), bi = (c.bi || []).filter(x => x && x[0]);
+    let f1 = ex.slice(0, 2).join('\n');
+    if (f1) f1 = markupLines(injectCloze(f1, c.front, groups), groups);
+    if (!f1) f1 = '<i>no direct mapping：缓存中无该词英文例句</i>';
+    segs.push({ kind:'text', frame:'点击显示更多 · 英文例句', html:f1, hidden:true });
+    let f2 = bi.slice(0, 2).map(x => x[0] + '\n' + (x[1] || '')).join('\n');
+    if (f2) f2 = markupLines(f2, groups);
+    else f2 = markupLines((ex[0] ? ex[0] + '\n' : '') +
+      (c.back || 'no direct mapping：无中英翻译与释义'), groups);
+    segs.push({ kind:'text', frame:'点击显示更多 · 中文和英文的翻译', html:f2, hidden:true });
+    return noteFrame(c, segs, groups);
+  }
+  /* sl-brain cards are first-class too: 1) card conclusion (cloze on the aspect),
+   * 2) evidence / linked cards / sources / meta. Built from card_get(body) + card_list meta. */
+  function compileBrainFrames(c) {
+    const groups = new Set(), segs = [];
+    const claim = c.claim || c.back || '（此卡仅有标题：请回到 sl-brain 查看正文）';
+    segs.push({ kind:'text', frame:'点击显示更多 · 卡片结论',
+                html:markupLines(injectCloze(claim, c.front, groups), groups), hidden:true });
+    const lines = [];
+    if (c.evidence) lines.push('证据：' + c.evidence);
+    (c.links || []).forEach(x => lines.push(x));
+    if (c.sources) lines.push('来源：' + c.sources);
+    if (c.metaShort) lines.push(c.metaShort);
+    if (!lines.length) lines.push('no direct mapping：该卡无证据 / 关联 / 来源字段');
+    segs.push({ kind:'text', frame:'点击显示更多 · 证据 · 关联 · 来源',
+                html:markupLines(lines.join('\n'), groups), hidden:true });
+    return noteFrame(c, segs, groups);
   }
 
   function compile(c) {
@@ -607,10 +682,12 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     const live = all.filter(c => !progress[c.id]?.known && !progress[c.id]?.paused);
     const due = live.filter(c => (progress[c.id]?.due || 0) <= now && progress[c.id]?.reps > 0);
     const fresh = live.filter(c => !progress[c.id] || !progress[c.id].reps);
-    const freshRich = fresh.filter(c => c.eg?.length || c.bi?.length);
-    const freshPlain = fresh.filter(c => !c.eg?.length && !c.bi?.length);
+    const freshRich = fresh.filter(c => c.kind === 'word' && (c.eg?.length || c.bi?.length));
+    const brainFresh = fresh.filter(c => c.kind !== 'word');
+    const freshPlain = fresh.filter(c => c.kind === 'word' && !c.eg?.length && !c.bi?.length);
     const quiz = shuffled(D.brainCards).slice(0, 3).map(c => byId[c.id]).filter(Boolean);
-    return shuffled(due).concat(shuffled(freshRich).slice(0, 10), shuffled(freshPlain).slice(0, 2), quiz)
+    return shuffled(due).concat(shuffled(brainFresh).slice(0, 4), shuffled(freshRich).slice(0, 8),
+      shuffled(freshPlain).slice(0, 2), quiz)
       .filter((c, i, a) => c && a.findIndex(x => x.id === c.id) === i).slice(0, 20);
   }
   function renderProgress() {
