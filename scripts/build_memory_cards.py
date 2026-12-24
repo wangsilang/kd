@@ -7,15 +7,19 @@ Sources:
 
 Outputs (next to --out):
   * memory-cards.html       (shell, no inline scripts)
-  * memory-cards-data.js    (window.MC_DATA = {...})
+  * memory-cards-data.js    (window.MC_DATA = {...}; word cards may carry eg/bi)
   * memory-cards.js         (Kolb x forgetting-cycle loop + Markji-style card abilities)
   * wtfm.css                (copied from the shared wtfm stylesheet)
 
 Card abilities in the JS shell: answer line "---", grouped cloze [F#n#text],
 [Choice#...], rich text/link/card reference, auto cloze for plain cards,
-progressive reveal, three feedback buttons with next intervals, study toolbar,
-memory history, curves, retention and calendar.
-Use --shell-only to refresh html/js/css without recollecting card data.
+two reveal frames (English example / Chinese+English translation), progressive
+reveal, three feedback buttons with next intervals, study toolbar, memory
+history, curves, retention and calendar.
+eg (English examples) and bi (bilingual pairs) come from the kd cache eg.au /
+eg.bi fields, capped at RICH_BUDGET recent cards to bound the data file.
+Use --shell-only to refresh html/js/css; --data-only to recollect word cards
+with examples while keeping the existing sl-brain cards.
 """
 from __future__ import annotations
 
@@ -42,18 +46,51 @@ def brain_call(op: str, params: dict, timeout: float = 6.0) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+RICH_BUDGET = 6000  # cap example sentences so the generated data file stays small
+
+
+def examples(obj: dict) -> tuple[list[str], list[list[str]]]:
+    """English example sentences (frame 1) and bilingual pairs (frame 2)."""
+    eg = obj.get("eg") or {}
+    en: list[str] = []
+    bi: list[list[str]] = []
+    for row in (eg.get("au") or [])[:3]:
+        if row and row[0]:
+            en.append(str(row[0])[:180])
+    for row in (eg.get("bi") or [])[:3]:
+        if not row or not row[0]:
+            continue
+        e, z = str(row[0])[:180], str(row[1] or "")[:180] if len(row) > 1 else ""
+        if z:
+            bi.append([e, z])
+        else:
+            en.append(e)
+    if not en and bi:
+        en = [bi[0][0]]
+    return en[:2], bi[:2]
+
+
 def collect_words(daily: Path, cache_db: Path) -> list[dict]:
     """Historical words: the kd cache DB (all past queries, with definitions)
-    plus any D:/Daily/kd_*.txt logs. Most recently queried first."""
+    plus any D:/Daily/kd_*.txt logs. Most recently queried first.
+    Recently queried cards also carry eg (English sentences) and bi (bilingual
+    pairs) for the two reveal frames; capped by RICH_BUDGET."""
     words: list[dict] = []
     seen: set[str] = set()
+    rich = [RICH_BUDGET]
 
-    def add(front: str, back: str = "", ts: str = "") -> None:
+    def add(front: str, back: str = "", ts: str = "", eg: list[str] | None = None,
+            bi: list[list[str]] | None = None) -> None:
         w = str(front or "").strip()
         if not w or w.startswith("#") or w.lower() == "exit" or w.lower() in seen:
             return
         seen.add(w.lower())
-        words.append({"front": w, "back": back[:300], "ts": ts})
+        card = {"front": w, "back": back[:300], "ts": ts}
+        if rich[0] > 0 and (eg or bi):
+            card["eg"] = eg or []
+            card["bi"] = bi or []
+            rich[0] -= 1
+        words.append(card)
 
     if cache_db.is_file():
         try:
@@ -61,16 +98,17 @@ def collect_words(daily: Path, cache_db: Path) -> list[dict]:
             for table in ("en", "ch"):
                 for q, detail, ts in con.execute(
                         f"select query, detail, update_time from {table} order by update_time desc"):
-                    back = ""
+                    back, eg, bi = "", [], []
                     try:
                         obj = json.loads(zlib.decompress(detail).decode("utf-8"))
                         para = " ".join(str(x) for x in (obj.get("para") or []))
                         pron = obj.get("pron") or {}
                         p = " / ".join(f"{k}:{v}" for k, v in pron.items() if v)
                         back = (p + "  " + para).strip()
+                        eg, bi = examples(obj)
                     except Exception:
                         pass
-                    add(q, back, str(ts or ""))
+                    add(q, back, str(ts or ""), eg, bi)
             con.close()
         except Exception as e:
             print("kd cache DB unavailable:", e)
@@ -122,10 +160,31 @@ def main() -> int:
     ap.add_argument("--brain-limit", type=int, default=500)
     ap.add_argument("--shell-only", action="store_true",
                     help="rewrite only the html/js/css shell from embedded templates (keep data file)")
+    ap.add_argument("--data-only", action="store_true",
+                    help="recollect word cards with example sentences; keep sl-brain cards from existing data")
     args = ap.parse_args()
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if args.data_only:
+        words = collect_words(Path(args.daily_dir), Path(args.cache_db))
+        data_path = out.parent / "memory-cards-data.js"
+        old = {}
+        if data_path.is_file():
+            try:
+                old = json.loads(data_path.read_text(encoding="utf-8")[len("window.MC_DATA = "):].strip().rstrip(";"))
+            except Exception as e:
+                print("old data unreadable:", e)
+        data = {"words": words, "brainCards": old.get("brainCards") or [],
+                "intervals": old.get("intervals") or [0, 1, 2, 4, 7, 15, 30],
+                "generatedAt": __import__("datetime").datetime.now().isoformat(timespec="seconds")}
+        data_path.write_text("window.MC_DATA = " + json.dumps(data, ensure_ascii=False, indent=1) + ";\n",
+                             encoding="utf-8", newline="\n")
+        print(json.dumps({"ok": True, "dataOnly": True, "words": len(words),
+                          "withExamples": sum(1 for w in words if w.get("eg") or w.get("bi")),
+                          "brainCards": len(data["brainCards"]),
+                          "dataBytes": data_path.stat().st_size}, ensure_ascii=False))
+        return 0
     if args.shell_only:
         (out.parent / "memory-cards.js").write_text(JS, encoding="utf-8", newline="\n")
         if WTFM_CSS.is_file():
@@ -263,9 +322,10 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
 
   const all = [].concat(
     D.words.map(w => typeof w === 'string'
-      ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w }
-      : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'', title:w.front }),
-    D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title })));
+      ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w, eg:[], bi:[] }
+      : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'',
+          title:w.front, eg:w.eg||[], bi:w.bi||[] }),
+    D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title, eg:[], bi:[] })));
   const byId = Object.fromEntries(all.map(c => [c.id, c]));
   const rec = id => progress[id] || (progress[id] = { stage:0, due:0, reps:0, lapses:0, last:0 });
   const shuffled = a => a.slice().sort(() => Math.random() - 0.5);
@@ -323,7 +383,48 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     return '---\n' + text;
   }
 
+  function markupLines(text, groups) {
+    return text.split('\n').map(l => inlineMarkup(l, groups)).join('<br>');
+  }
+  function injectCloze(text, front, groups) {
+    const keys = String(front || '').toLowerCase()
+      .split(/[^a-z0-9]+/).filter(w => w.length >= 3).sort((a, b) => b.length - a.length);
+    for (const k of keys) {
+      const re = new RegExp('(' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'i');
+      if (re.test(text)) { groups.add(1); return text.replace(re, '[F#1#$1]'); }
+    }
+    return text;
+  }
+  /* Two independent reveal frames: 1) English example, 2) Chinese + English translation.
+   * Data comes from the kd cache eg.bi / eg.au; missing items are labelled honestly. */
+  function compileFrames(c) {
+    const groups = new Set(), segs = [];
+    const ex = (c.eg || []).filter(Boolean), bi = (c.bi || []).filter(x => x && x[0]);
+    const isWord = c.kind === 'word';
+    let f1 = ex.slice(0, 2).join('\n');
+    if (f1) f1 = markupLines(injectCloze(f1, c.front, groups), groups);
+    if (!f1) f1 = isWord ? '<i>no direct mapping：缓存中无该词英文例句</i>'
+                         : markupLines(c.back || '（知识卡无正文）', groups);
+    segs.push({ kind:'text', frame:isWord ? '点击显示更多 · 英文例句' : '点击显示更多 · 知识卡要点',
+                html:f1, hidden:true });
+    let f2 = bi.slice(0, 2).map(x => x[0] + '\n' + (x[1] || '')).join('\n');
+    if (f2) f2 = markupLines(f2, groups);
+    else if (isWord) f2 = markupLines((ex[0] ? ex[0] + '\n' : '') +
+      (c.back || 'no direct mapping：无中英翻译与释义'), groups);
+    else f2 = '<i>no direct mapping：知识卡无中英翻译</i>';
+    segs.push({ kind:'text', frame:isWord ? '点击显示更多 · 中文和英文的翻译' : '点击显示更多 · 笔记与出处',
+                html:f2, hidden:true });
+    const note = rec(c.id).note;
+    if (note) segs.push({ kind:'text', frame:'点击显示更多 · 我的理解',
+                          html:markupLines(note, groups), hidden:true });
+    return { segs, groups };
+  }
+
   function compile(c) {
+    const syntax = /\[F#|(^|\n)\s*---\s*(\n|$)|\[Choice#/.test(c.back || '');
+    return syntax ? compileSyntax(c) : compileFrames(c);
+  }
+  function compileSyntax(c) {
     let text = autoMake(c, c.back || '（此卡暂无内置释义：在 Kolb 的 AC 阶段写下你自己的理解）');
     const note = rec(c.id).note;
     if (note) text += '\n---\n我的理解：' + note;
@@ -365,9 +466,14 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
       el.dataset.i = i;
       if (state.revealed.has(i)) el.classList.add('shown');
       else { el.classList.add('masked'); if (i === firstMasked) el.classList.add('next'); }
+      el.dataset.frame = seg.frame || '点击显示更多';
       const inner = document.createElement('div'); inner.className = 'mc2-seg-inner';
       if (seg.kind === 'choice') fillChoice(inner, seg, i); else inner.innerHTML = seg.html;
       el.append(inner);
+      el.addEventListener('click', ev => {
+        if (state.revealed.has(i)) return;
+        ev.stopPropagation(); state.revealed.add(i); renderBody(); maybeGrade();
+      });
       box.append(el);
     });
     box.querySelectorAll('.mc2-cloze').forEach(sp => {
@@ -501,8 +607,10 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     const live = all.filter(c => !progress[c.id]?.known && !progress[c.id]?.paused);
     const due = live.filter(c => (progress[c.id]?.due || 0) <= now && progress[c.id]?.reps > 0);
     const fresh = live.filter(c => !progress[c.id] || !progress[c.id].reps);
+    const freshRich = fresh.filter(c => c.eg?.length || c.bi?.length);
+    const freshPlain = fresh.filter(c => !c.eg?.length && !c.bi?.length);
     const quiz = shuffled(D.brainCards).slice(0, 3).map(c => byId[c.id]).filter(Boolean);
-    return shuffled(due).concat(shuffled(fresh).slice(0, 10), quiz)
+    return shuffled(due).concat(shuffled(freshRich).slice(0, 10), shuffled(freshPlain).slice(0, 2), quiz)
       .filter((c, i, a) => c && a.findIndex(x => x.id === c.id) === i).slice(0, 20);
   }
   function renderProgress() {
