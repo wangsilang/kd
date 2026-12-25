@@ -252,6 +252,18 @@ def collect_brain_cards(limit: int = 40) -> list[dict]:
     return out
 
 
+def refresh_atlas() -> bool:
+    """Re-apply CC BY 4.0 Word Atlas metadata after any data rebuild."""
+    import subprocess
+    script = Path(__file__).with_name("atlas_merge.py")
+    dataset = Path(__file__).parent.parent / "data" / "word-atlas.json"
+    if not (script.is_file() and dataset.is_file()):
+        return False
+    r = subprocess.run([__import__("sys").executable, str(script), "--assets", "200", "--no-download"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return r.returncode == 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--daily-dir", default="D:/Daily")
@@ -285,7 +297,8 @@ def main() -> int:
                 "generatedAt": __import__("datetime").datetime.now().isoformat(timespec="seconds")}
         data_path.write_text("window.MC_DATA = " + json.dumps(data, ensure_ascii=False, indent=1) + ";\n",
                              encoding="utf-8", newline="\n")
-        print(json.dumps({"ok": True, "dataOnly": True, "words": len(words),
+        atlas_ok = refresh_atlas()
+        print(json.dumps({"ok": True, "dataOnly": True, "atlasMerged": atlas_ok, "words": len(words),
                           "withExamples": sum(1 for w in words if w.get("eg") or w.get("bi")),
                           "brainCards": len(data["brainCards"]),
                           "dataBytes": data_path.stat().st_size}, ensure_ascii=False))
@@ -309,6 +322,7 @@ def main() -> int:
     (out.parent / "memory-cards-data.js").write_text(
         "window.MC_DATA = " + json.dumps(data, ensure_ascii=False, indent=1) + ";\n",
         encoding="utf-8", newline="\n")
+    refresh_atlas()
     (out.parent / "memory-cards.js").write_text(JS, encoding="utf-8", newline="\n")
     if WTFM_CSS.is_file():
         shutil.copy2(WTFM_CSS, out.parent / "wtfm.css")
@@ -391,6 +405,8 @@ HTML = """<!doctype html>
     <div id="mc2-curves" class="mc2-curves"></div></section>
   <section class="entry-section"><div class="section-title-row"><div><h2>记忆持久度</h2><p>当前各阶段卡片数（阶段越高，间隔越长）。</p></div></div>
     <div id="mc2-retention" class="mc2-retention"></div></section>
+  <section class="entry-section"><div class="section-title-row"><div><h2>词汇星图 · 话题 × 难度</h2><p>Word Atlas 的 19 话题与 CEFR A1–C2；格内为已学词数，点击可筛选。</p></div></div>
+    <div id="mc2-matrix" class="mc2-matrix"></div></section>
   <section class="entry-section"><div class="section-title-row"><div><h2>学习日历</h2><p>最近 35 天，有反馈记录的日子高亮（签到回顾）。</p></div></div>
     <div id="mc2-calendar" class="mc2-calendar"></div></section>
   <section class="entry-section"><div class="section-title-row"><div><h2>学习底栏设置</h2><p>参考墨墨「学习工具底栏」：固定返回上一张 / 隐藏答案，其余可开关。</p></div></div>
@@ -398,7 +414,7 @@ HTML = """<!doctype html>
     <button type="button" id="mc-reset" class="mc-btn">清空复习进度</button></section>
 </section>
 </main>
-<footer class="beian"><span>Local memory cards · no cloud push</span><span id="mc-generated"></span></footer>
+<footer class="beian"><span>Local memory cards · no cloud push</span><span>插画 / 音频 / 词库补充 © <a href="https://github.com/designfuchen/word-atlas" target="_blank" rel="noopener">Word Atlas contributors（词光）</a> · <a href="https://github.com/designfuchen/word-atlas/blob/main/CONTENT_LICENSE.md" target="_blank" rel="noopener">CC BY 4.0</a>（本地有增补与筛选）</span><span id="mc-generated"></span></footer>
 <script src="memory-cards-data.js" defer></script>
 <script src="memory-cards.js" defer></script>
 </body></html>
@@ -439,7 +455,7 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
             senses:[], ipa:{}, source:'' }
         : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'',
             title:w.front, eg:w.eg||[], bi:w.bi||[], senses:w.senses||[], ipa:w.ipa||{},
-            source:w.source||'' }),
+            source:w.source||'', atlas:w.atlas||null }),
       D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title,
         eg:[], bi:[], claim:c.claim||'', evidence:c.evidence||'', links:c.links||[],
         sources:c.sources||'', metaShort:c.metaShort||'' })));
@@ -532,9 +548,10 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
    * Data comes from the kd cache eg.bi / eg.au; missing items are labelled honestly. */
   function compileFrames(c) {
     if (c.kind !== 'word') return compileBrainFrames(c);
-    const groups = new Set(), segs = [];
+    const groups = new Set(), segs = [], a = c.atlas || {};
     const ex = (c.eg || []).filter(Boolean), bi = (c.bi || []).filter(x => x && x[0]);
     let f1 = ex.slice(0, 2).join('\n');
+    if (!f1) f1 = (a.ex || []).map(x => x[0]).slice(0, 2).join('\n');
     if (f1) f1 = markupLines(injectCloze(f1, c.front, groups), groups);
     if (!f1) f1 = '<i>no direct mapping：缓存中无该词英文例句</i>';
     segs.push({ kind:'text', frame:'点击显示更多 · 英文例句', html:f1, hidden:true });
@@ -542,13 +559,21 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     // then the dictionary source. Everything comes from the kd cache.
     const parts = [];
     (c.senses || []).forEach(s => parts.push(s.pos + ' ' + s.zh));
-    bi.slice(0, 2).forEach(x => { parts.push(x[0]); if (x[1]) parts.push(x[1]); });
+    const pairs = bi.length ? bi.slice(0, 2) : (a.ex || []).map(x => [x[0], x[1]]).slice(0, 2);
+    pairs.forEach(x => { parts.push(x[0]); if (x[1]) parts.push(x[1]); });
     if (!parts.length) {
       if (ex[0]) parts.push(ex[0]);
       if (c.back) parts.push(c.back);
     }
     if (!parts.length) parts.push('no direct mapping：无中英翻译与释义');
+    if (a.enSense) parts.push('英文释义：' + a.enSense);
+    if ((a.col || []).length) parts.push('搭配：' + a.col.join(' · '));
+    if ((a.fam || []).length) parts.push('词族：' + a.fam.join(' · '));
+    if ((a.syn || []).length) parts.push('近义：' + a.syn.join(' · '));
+    if ((a.ant || []).length) parts.push('反义：' + a.ant.join(' · '));
+    if (a.tip) parts.push('用法：' + a.tip);
     if (c.source) parts.push('来源：' + c.source);
+    if (c.atlas) parts.push('词条补充：Word Atlas contributors（词光）· CC BY 4.0');
     const f2 = markupLines(parts.join('\n'), groups);
     segs.push({ kind:'text', frame:'点击显示更多 · 中文和英文的翻译', html:f2, hidden:true });
     return noteFrame(c, segs, groups);
@@ -791,11 +816,13 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     const due = live.filter(c => (progress[c.id]?.due || 0) <= now && progress[c.id]?.reps > 0);
     const fresh = live.filter(c => !progress[c.id] || !progress[c.id].reps);
     const freshRich = fresh.filter(c => c.kind === 'word' && (c.eg?.length || c.bi?.length));
+    const assetWords = new Set(D.assetWords || []);
+    const freshAsset = fresh.filter(c => c.kind === 'word' && assetWords.has(String(c.front).toLowerCase()));
     const brainFresh = fresh.filter(c => c.kind !== 'word');
     const freshPlain = fresh.filter(c => c.kind === 'word' && !c.eg?.length && !c.bi?.length);
     const quiz = shuffled(D.brainCards).slice(0, 3).map(c => byId[c.id]).filter(Boolean);
-    return shuffled(due).concat(shuffled(brainFresh).slice(0, 4), shuffled(freshRich).slice(0, 8),
-      shuffled(freshPlain).slice(0, 2), quiz)
+    return shuffled(due).concat(shuffled(brainFresh).slice(0, 4), shuffled(freshAsset).slice(0, 4),
+      shuffled(freshRich).slice(0, 6), shuffled(freshPlain).slice(0, 2), quiz)
       .filter((c, i, a) => c && a.findIndex(x => x.id === c.id) === i).slice(0, 20);
   }
   function renderProgress() {
@@ -805,31 +832,55 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     $('mc2-progress-text').textContent = '今日待学 ' + Math.max(0, total - session.done) + ' 张 · 已完成 ' + session.done + '/' + total + ' · ' + pct + '%';
   }
   function speak(text, lang) {
-    if (!window.speechSynthesis || !text) return;   // no audio assets: browser TTS
+    if (!window.speechSynthesis || !text) return;   // fallback: browser TTS
     try {
       const u = new SpeechSynthesisUtterance(text);
       u.lang = lang; u.rate = 0.9;
       speechSynthesis.cancel(); speechSynthesis.speak(u);
     } catch (e) {}
   }
+  const assetWord = c => encodeURIComponent(String(c.front || '').toLowerCase());
+  function playAsset(c, sub, text, lang) {
+    const a = new Audio('/atlas/audio/' + sub + '/' + assetWord(c) + '.mp3');
+    a.play().catch(() => speak(text, lang));   // missing asset -> TTS fallback
+  }
+  function renderIllustration(c) {
+    $('mc2-card').querySelectorAll('.mc2-illustration').forEach(x => x.remove());
+    if (c.kind !== 'word' || !c.atlas) return;
+    const img = document.createElement('img');
+    img.className = 'mc2-illustration'; img.alt = '';
+    img.src = '/atlas/img/' + assetWord(c) + '.webp';
+    img.addEventListener('error', () => img.remove());
+    img.addEventListener('click', ev => ev.stopPropagation());
+    $('mc2-wordhead').after(img);
+  }
   function renderWordHead(c) {
     const box = $('mc2-wordhead'); box.replaceChildren();
-    const addSpeak = (text, lang, txt) => {
+    const addSpeak = (text, lang, txt, sub) => {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'mc2-speak';
       b.textContent = txt;
-      b.addEventListener('click', ev => { ev.stopPropagation(); speak(text, lang); });
+      b.addEventListener('click', ev => {
+        ev.stopPropagation();
+        sub ? playAsset(c, sub, text, lang) : speak(text, lang);
+      });
       box.append(b);
     };
     if (c.kind === 'word') {
       const ipa = c.ipa || {};
-      [['英', ipa.uk, 'en-GB'], ['美', ipa.us, 'en-US']].forEach(([k, v, lang]) => {
+      [['英', ipa.uk, 'en-GB', 'uk'], ['美', ipa.us, 'en-US', 'us']].forEach(([k, v, lang, sub]) => {
         if (!v) return;
         const s = document.createElement('span'); s.className = 'mc2-ipa';
-        s.textContent = k + ' /' + v + '/';
-        box.append(s); addSpeak(c.front, lang, k + '音');
+        s.textContent = k + ' /' + v.replace(/^\/|\/$/g, '') + '/';
+        box.append(s); addSpeak(c.front, lang, k + '音', sub);
       });
-      if (!(ipa.uk || ipa.us)) addSpeak(c.front, 'en-US', '朗读单词');
-      if ((c.eg || [])[0]) addSpeak(c.eg[0], 'en-US', '朗读例句');
+      if (!(ipa.uk || ipa.us)) addSpeak(c.front, 'en-US', '朗读单词', 'us');
+      const ex = (c.eg || [])[0] || (c.atlas?.ex || [])[0]?.[0];
+      if (ex) addSpeak(ex, 'en-US', '朗读例句', 'ex');
+    }
+    if (c.atlas?.cefr) {
+      const b = document.createElement('span'); b.className = 'mc2-badge';
+      b.textContent = c.atlas.cefr + (c.atlas.topic ? ' · ' + c.atlas.topic : '');
+      box.append(b);
     }
     if (c.source) {
       const s = document.createElement('span'); s.className = 'mc2-source';
@@ -848,7 +899,7 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
               revealed:new Set(), choicePicked:{}, hinted:false };
     $('mc2-card-tag').textContent = c.kind === 'word' ? 'word · 单词卡' : 'sl-brain · 知识卡';
     $('mc2-card-front').textContent = c.front || '（无卡面）';
-    renderWordHead(c);
+    renderWordHead(c); renderIllustration(c);
     $('mc2-card-pos').textContent = (session.i + 1) + '/' + session.q.length;
     $('mc-grade').hidden = true; $('mc-grade').replaceChildren();
     renderBody(); updateHint(); renderToolbar(); buildKolb(c); renderHistory(c.id);
@@ -971,6 +1022,10 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   }
   function filteredCards() {
     const P = id => progress[id] || {};
+    if (String(session.filter).startsWith('cell:')) {
+      const parts = String(session.filter).split(':');
+      return all.filter(c => c.atlas?.topic === parts[1] && c.atlas?.cefr === parts[2]).slice(0, 12);
+    }
     if (session.filter === 'new') return all.filter(c => !P(c.id).reps).slice(0, 12);
     if (session.filter === 'learning')
       return all.filter(c => P(c.id).reps > 0 && !P(c.id).known && (P(c.id).stability || 0) < 21).slice(0, 12);
@@ -982,7 +1037,8 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   function renderQueue() {
     const list = filteredCards(), box = $('mc-queue');
     $('mc-queue-info').textContent = '当前筛选：' +
-      (FILTERS.find(x => x[0] === session.filter) || [])[1] + ' · ' + list.length +
+      ((FILTERS.find(x => x[0] === session.filter) || [])[1] ||
+       String(session.filter).replace('cell:', '话题 ')) + ' · ' + list.length +
       ' 张 · 已掌握＝记忆稳定度 ≥ 21 天；错词本重练不计入正确率';
     box.replaceChildren();
     list.forEach(c => {
@@ -1093,6 +1149,41 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     }
     box.innerHTML = cells + '<p class="mc2-empty">近 35 天 · 高亮格为有反馈记录的日子</p>';
   }
+  /* Static replacement for the WebGL2 galaxy: 19 topics x 6 CEFR levels. */
+  const CEFR = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
+  function renderMatrix() {
+    const box = $('mc2-matrix'); if (!box) return;
+    const grid = {};
+    all.forEach(c => {
+      const a = c.atlas;
+      if (a?.topic && a?.cefr) (grid[a.topic + '|' + a.cefr] ||= []).push(c);
+    });
+    const topics = [...new Set(all.map(c => c.atlas?.topic).filter(Boolean))].sort();
+    box.replaceChildren();
+    const h0 = document.createElement('div'); h0.className = 'mc2-mh';
+    h0.textContent = '话题 / 难度'; box.append(h0);
+    CEFR.forEach(k => {
+      const h = document.createElement('div'); h.className = 'mc2-mh'; h.textContent = k; box.append(h);
+    });
+    topics.forEach(t => {
+      const r = document.createElement('div'); r.className = 'mc2-mrow'; r.textContent = t; box.append(r);
+      CEFR.forEach(k => {
+        const cards = grid[t + '|' + k] || [], seen = cards.filter(c => progress[c.id]?.reps > 0).length;
+        const b = document.createElement('button'); b.type = 'button';
+        b.className = 'mc2-cell' + (seen ? ' on' : '');
+        b.textContent = seen ? seen + '/' + cards.length : String(cards.length || '');
+        b.title = t + ' · ' + k + '：' + cards.length + ' 词，已学 ' + seen;
+        b.addEventListener('click', () => {
+          session.filter = 'cell:' + t + ':' + k;
+          renderFilters(); renderQueue(); switchView('library');
+        });
+        box.append(b);
+      });
+    });
+    const note = document.createElement('p'); note.className = 'mc2-matrix-note';
+    note.textContent = '格内：总数或「已学/总数」；点击筛选。来源 Word Atlas contributors（词光）· CC BY 4.0';
+    box.append(note);
+  }
   function renderSettings() {
     const box = $('mc2-settings'); if (!box) return; box.replaceChildren();
     [['feedback', '卡片反馈'], ['pad', '手写板'], ['known', '标记熟知'], ['pause', '暂停复习']].forEach(([k, txt]) => {
@@ -1113,7 +1204,7 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
       const on = b.dataset.view === v;
       b.classList.toggle('active', on); b.setAttribute('aria-selected', String(on));
     });
-    if (v === 'stats') { renderStats(); renderCurves(); renderRetention(); renderCalendar(); renderSettings(); }
+    if (v === 'stats') { renderStats(); renderCurves(); renderRetention(); renderCalendar(); renderMatrix(); renderSettings(); }
     if (v === 'library') { renderQueue(); renderHistory(state.card?.id); }
   }
   document.querySelectorAll('.mc2-tab').forEach(b =>
@@ -1229,7 +1320,7 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   // through a direct in-process sl-brain gateway API call, never a listener.
   session.q = queue();
   renderFilters(); renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention();
-  renderCalendar(); renderSettings(); renderToolbar();
+  renderCalendar(); renderMatrix(); renderSettings(); renderToolbar();
   if (session.q.length) openCard(session.q[0].id, true);
 })();
 """
