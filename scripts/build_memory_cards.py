@@ -97,6 +97,37 @@ def examples(obj: dict) -> tuple[list[str], list[list[str]]]:
     return en[:2], bi[:2]
 
 
+WORD_POS = r"(?:n|v|vt|vi|adj|adv|prep|conj|pron|int|num|aux|art|misc)\."
+
+
+def word_senses(para: str) -> list[dict]:
+    """Word Atlas-style senses: split a Chinese definition into {pos, zh}."""
+    chunks = re.split(r"(?<=\s)(?=" + WORD_POS + r"\s)", para)
+    out = []
+    for c in chunks:
+        m = re.match(r"^(" + WORD_POS + r")\s*(.+)$", c.strip(), re.S)
+        if m:
+            out.append({"pos": m.group(1), "zh": m.group(2).strip()[:160]})
+    return out[:3]
+
+
+def word_meta(obj: dict) -> dict:
+    """Structured fields actually present in the kd cache; never invented."""
+    pron = obj.get("pron") or {}
+    eg = obj.get("eg") or {}
+    source = ""
+    for row in (eg.get("bi") or [])[:3]:
+        if row and len(row) > 2 and row[2]:
+            source = str(row[2])[:60]; break
+    if not source:
+        for row in (eg.get("au") or [])[:3]:
+            if row and len(row) > 1 and row[1]:
+                source = str(row[1])[:60]; break
+    return {"senses": word_senses(" ".join(str(x) for x in (obj.get("para") or []))),
+            "ipa": {"uk": str(pron.get("英") or ""), "us": str(pron.get("美") or "")},
+            "source": source}
+
+
 def collect_words(daily: Path, cache_db: Path) -> list[dict]:
     """Historical words: the kd cache DB (all past queries, with definitions)
     plus any D:/Daily/kd_*.txt logs. Most recently queried first.
@@ -107,7 +138,7 @@ def collect_words(daily: Path, cache_db: Path) -> list[dict]:
     rich = [RICH_BUDGET]
 
     def add(front: str, back: str = "", ts: str = "", eg: list[str] | None = None,
-            bi: list[list[str]] | None = None) -> None:
+            bi: list[list[str]] | None = None, meta: dict | None = None) -> None:
         w = str(front or "").strip()
         if not w or w.startswith("#") or w.lower() == "exit" or w.lower() in seen:
             return
@@ -116,6 +147,10 @@ def collect_words(daily: Path, cache_db: Path) -> list[dict]:
         if rich[0] > 0 and (eg or bi):
             card["eg"] = eg or []
             card["bi"] = bi or []
+            if meta:
+                card["senses"] = meta.get("senses") or []
+                card["ipa"] = meta.get("ipa") or {}
+                card["source"] = meta.get("source") or ""
             rich[0] -= 1
         words.append(card)
 
@@ -125,7 +160,7 @@ def collect_words(daily: Path, cache_db: Path) -> list[dict]:
             for table in ("en", "ch"):
                 for q, detail, ts in con.execute(
                         f"select query, detail, update_time from {table} order by update_time desc"):
-                    back, eg, bi = "", [], []
+                    back, eg, bi, meta = "", [], [], None
                     try:
                         obj = json.loads(zlib.decompress(detail).decode("utf-8"))
                         para = " ".join(str(x) for x in (obj.get("para") or []))
@@ -133,9 +168,10 @@ def collect_words(daily: Path, cache_db: Path) -> list[dict]:
                         p = " / ".join(f"{k}:{v}" for k, v in pron.items() if v)
                         back = (p + "  " + para).strip()
                         eg, bi = examples(obj)
+                        meta = word_meta(obj)
                     except Exception:
                         pass
-                    add(q, back, str(ts or ""), eg, bi)
+                    add(q, back, str(ts or ""), eg, bi, meta)
             con.close()
         except Exception as e:
             print("kd cache DB unavailable:", e)
@@ -315,6 +351,7 @@ HTML = """<!doctype html>
     </div>
     <div class="mc2-card" id="mc2-card" role="button" tabindex="0" aria-label="点击卡片显示答案">
       <div class="mc2-card-front" id="mc2-card-front">（未选卡片）</div>
+      <div class="mc2-wordhead" id="mc2-wordhead"></div>
       <div class="mc2-card-body" id="mc2-card-body"></div>
     </div>
     <div class="mc2-hint-row">
@@ -338,8 +375,10 @@ HTML = """<!doctype html>
 
 <section class="mc2-view" id="mc2-view-library" hidden>
   <section class="entry-section"><div class="section-title-row"><div><h2>今日路径</h2><p id="mc-queue-info">正在生成队列…</p></div></div>
-    <div id="mc-queue" class="entry-grid"></div></section>
-  <section class="entry-section"><div class="section-title-row"><div><h2>入口测验</h2><p>先考再学：随机 5 张，凭第一反应自评。</p></div></div>
+    <div class="mc2-filters" id="mc2-filters"></div>
+    <div id="mc-queue" class="entry-grid"></div>
+    <button type="button" id="mc2-export" class="mc-btn mc2-export">导出 Anki CSV</button></section>
+  <section class="entry-section"><div class="section-title-row"><div><h2>主动回忆 · 入口测验</h2><p>看义选词 / 拼写 / 第一反应自评；只有首次作答计入正确率。</p></div></div>
     <button type="button" id="mc-test-start" class="mc-btn">开始 5 题测验</button>
     <div id="mc-test" class="mc-test"></div></section>
   <section class="entry-section"><div class="section-title-row"><div><h2>卡片记忆历史</h2><p>点选上方任意卡片，查看其反馈记录、遗忘与难度轨迹。</p></div></div>
@@ -382,6 +421,7 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   const $ = id => document.getElementById(id);
   const D = window.MC_DATA || { words: [], brainCards: [], intervals: [0,1,2,4,7,15,30] };
   const KEY = 'mc-progress-v1', HKEY = 'mc-history-v1', SKEY = 'mc-settings-v1', CKEY = 'mc-compress-v1';
+  const WKEY = 'mc-wrong-v1', RETENTION = 0.9;
   const DAY = 86400000, INTS = D.intervals;
   const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k) || 'null') || d; } catch (e) { return d; } };
   let progress = load(KEY, {}), hist = load(HKEY, []);
@@ -395,9 +435,11 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   function buildIndex() {
     all = [].concat(
       D.words.map(w => typeof w === 'string'
-        ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w, eg:[], bi:[] }
+        ? { id:'w:'+w.toLowerCase(), kind:'word', front:w, back:'', title:w, eg:[], bi:[],
+            senses:[], ipa:{}, source:'' }
         : { id:'w:'+String(w.front||'').toLowerCase(), kind:'word', front:w.front, back:w.back||'',
-            title:w.front, eg:w.eg||[], bi:w.bi||[] }),
+            title:w.front, eg:w.eg||[], bi:w.bi||[], senses:w.senses||[], ipa:w.ipa||{},
+            source:w.source||'' }),
       D.brainCards.map(c => ({ id:c.id, kind:c.kind, front:c.front, back:c.back, title:c.title,
         eg:[], bi:[], claim:c.claim||'', evidence:c.evidence||'', links:c.links||[],
         sources:c.sources||'', metaShort:c.metaShort||'' })));
@@ -412,9 +454,12 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   const dayKey = t => new Date(t).toLocaleDateString('sv-SE');
   const label = n => n <= 0 ? '10 分钟后' : (n + ' 天后');
 
-  let session = { q: [], i: 0, done: 0, stack: [] };
+  let session = { q: [], i: 0, done: 0, stack: [], answered: new Set(), retry: false, filter: 'all' };
+  let wrong = load(WKEY, []);
+  if (!Array.isArray(wrong)) wrong = [];
+  const saveWrong = () => localStorage.setItem(WKEY, JSON.stringify(wrong.slice(-500)));
   let state = { card: null, segs: [], groups: new Set(), allGroups: new Set(),
-                revealed: new Set(), choicePicked: {} };
+                revealed: new Set(), choicePicked: {}, hinted: false };
 
   /* ---------- card content compiler (Markji-like syntax) ---------- */
   function inlineMarkup(text, groups) {
@@ -493,10 +538,18 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     if (f1) f1 = markupLines(injectCloze(f1, c.front, groups), groups);
     if (!f1) f1 = '<i>no direct mapping：缓存中无该词英文例句</i>';
     segs.push({ kind:'text', frame:'点击显示更多 · 英文例句', html:f1, hidden:true });
-    let f2 = bi.slice(0, 2).map(x => x[0] + '\n' + (x[1] || '')).join('\n');
-    if (f2) f2 = markupLines(f2, groups);
-    else f2 = markupLines((ex[0] ? ex[0] + '\n' : '') +
-      (c.back || 'no direct mapping：无中英翻译与释义'), groups);
+    // Structured senses first (Word Atlas style), then bilingual examples,
+    // then the dictionary source. Everything comes from the kd cache.
+    const parts = [];
+    (c.senses || []).forEach(s => parts.push(s.pos + ' ' + s.zh));
+    bi.slice(0, 2).forEach(x => { parts.push(x[0]); if (x[1]) parts.push(x[1]); });
+    if (!parts.length) {
+      if (ex[0]) parts.push(ex[0]);
+      if (c.back) parts.push(c.back);
+    }
+    if (!parts.length) parts.push('no direct mapping：无中英翻译与释义');
+    if (c.source) parts.push('来源：' + c.source);
+    const f2 = markupLines(parts.join('\n'), groups);
     segs.push({ kind:'text', frame:'点击显示更多 · 中文和英文的翻译', html:f2, hidden:true });
     return noteFrame(c, segs, groups);
   }
@@ -617,7 +670,8 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   }
 
   function revealGroup(g) { state.groups.add(g); renderBody(); maybeGrade(); }
-  function revealAll() {
+  function revealAll(hint) {
+    if (hint) state.hinted = true;
     state.segs.forEach((s, i) => state.revealed.add(i));
     state.allGroups.forEach(g => state.groups.add(g));
     state.segs.forEach((s, i) => {
@@ -660,19 +714,39 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   }
   function maybeGrade() { updateHint(); if (complete() && settings.feedback) showGrade(); }
 
+  /* FSRS-like scheduling: stability (days) + difficulty, target retention 0.9.
+   * Replaces the fixed interval ladder while keeping stage for legacy views. */
+  function fsrsStep(r, g) {
+    let S = r.stability || (g === 0 ? 0.4 : 1);
+    let D = r.difficulty == null ? 5 : r.difficulty;
+    if (g === 0) { D = Math.min(10, D + 0.8); S = Math.max(0.4, S * 0.35); }
+    else {
+      D = Math.max(1, D - (g === 2 ? 0.25 : 0.05));
+      const inc = g === 2 ? 1 + 0.12 * (11 - D) * Math.pow(S, -0.15)
+                          : 1 + 0.03 * (11 - D) * Math.pow(S, -0.1);
+      S = Math.min(3650, S * Math.max(1.15, inc));
+    }
+    const interval = g === 0 ? 0 : Math.max(1, Math.round(S * Math.log(RETENTION) / Math.log(0.9)));
+    return { S, D, interval };
+  }
+  const intervalLabel = iv => iv <= 0 ? '10 分钟后' : (iv + ' 天后');
+
   function showGrade() {
     const g = $('mc-grade'); g.hidden = false; g.replaceChildren();
     const t = document.createElement('p');
-    t.textContent = '这次掌握得如何？按钮下方为下次复习间隔 · ' + (session.done + ' / ' + session.q.length + ' 已完成');
+    t.textContent = '这次掌握得如何？按钮下方为下次复习间隔（目标记忆率 90%） · ' +
+      (session.done + ' / ' + session.q.length + ' 已完成') +
+      (state.hinted ? ' · 已用「查看答案」提示，最高只能评模糊' : '');
     g.append(t);
     const r = rec(state.card.id);
-    [['忘记', 0, label(0)], ['模糊', 1, label(INTS[r.stage] || 1)],
-     ['认识', 2, label(INTS[Math.min(INTS.length - 1, r.stage + 1)] || 1)]].forEach(([txt, v, iv]) => {
+    [['忘记', 0, intervalLabel(0)], ['模糊', 1, intervalLabel(fsrsStep(r, 1).interval)],
+     ['认识', 2, intervalLabel(fsrsStep(r, 2).interval)]].forEach(([txt, v, iv]) => {
       const b = document.createElement('button'); b.type = 'button';
       b.className = 'mc-btn mc2-grade-btn mc2-g' + v;
       b.innerHTML = '<strong></strong><small></small>';
       b.querySelector('strong').textContent = txt;
-      b.querySelector('small').textContent = iv;
+      b.querySelector('small').textContent = state.hinted && v === 2 ? '已用提示 · 最高模糊' : iv;
+      if (state.hinted && v === 2) b.disabled = true;
       let timer = null, suppress = false;
       b.addEventListener('click', () => { if (suppress) { suppress = false; return; } grade(v); });
       // long-press a feedback button hides the answer (Markji), without grading
@@ -685,13 +759,24 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     });
   }
 
-  function grade(g) {
+  function grade(rawG) {
     const c = state.card; if (!c) return;
-    const r = rec(c.id);
-    if (g === 0) { r.stage = 0; r.lapses++; r.due = Date.now() + 10 * 60000; }
-    else { r.stage = Math.min(INTS.length - 1, r.stage + (g === 2 ? 1 : 0)); r.due = Date.now() + (INTS[r.stage] || 1) * DAY; }
-    r.reps++; r.last = Date.now(); save();
-    hist.push({ id:c.id, t:Date.now(), g, stage:r.stage, due:r.due }); saveHist();
+    // anti-self-deception: hints cap the grade at Hard; retries never score.
+    const g = state.hinted ? Math.min(rawG, 1) : rawG;
+    const r = rec(c.id), step = fsrsStep(r, g);
+    r.stability = step.S; r.difficulty = step.D;
+    r.stage = Math.min(INTS.length - 1, Math.max(0, Math.round(Math.log2(step.interval + 1))));
+    r.due = Date.now() + (g === 0 ? 10 * 60000 : step.interval * DAY);
+    r.reps++; r.last = Date.now();
+    if (g === 0) r.lapses++;
+    const first = !session.answered.has(c.id) && !session.retry;
+    session.answered.add(c.id);
+    if (g === 0) { if (!wrong.includes(c.id)) wrong.push(c.id); }
+    else wrong = wrong.filter(x => x !== c.id);
+    save(); saveWrong();
+    hist.push({ id:c.id, t:Date.now(), g, stage:r.stage, due:r.due,
+                first, hinted:!!state.hinted, retry:!!session.retry }); saveHist();
+    session.retry = false;
     $('mc-grade').hidden = true; $('mc-grade').replaceChildren();
     session.done++;
     renderProgress(); renderQueue(); renderStats(); renderHistory(c.id);
@@ -719,6 +804,39 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     $('mc2-progress-fill').style.width = pct + '%';
     $('mc2-progress-text').textContent = '今日待学 ' + Math.max(0, total - session.done) + ' 张 · 已完成 ' + session.done + '/' + total + ' · ' + pct + '%';
   }
+  function speak(text, lang) {
+    if (!window.speechSynthesis || !text) return;   // no audio assets: browser TTS
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = lang; u.rate = 0.9;
+      speechSynthesis.cancel(); speechSynthesis.speak(u);
+    } catch (e) {}
+  }
+  function renderWordHead(c) {
+    const box = $('mc2-wordhead'); box.replaceChildren();
+    const addSpeak = (text, lang, txt) => {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'mc2-speak';
+      b.textContent = txt;
+      b.addEventListener('click', ev => { ev.stopPropagation(); speak(text, lang); });
+      box.append(b);
+    };
+    if (c.kind === 'word') {
+      const ipa = c.ipa || {};
+      [['英', ipa.uk, 'en-GB'], ['美', ipa.us, 'en-US']].forEach(([k, v, lang]) => {
+        if (!v) return;
+        const s = document.createElement('span'); s.className = 'mc2-ipa';
+        s.textContent = k + ' /' + v + '/';
+        box.append(s); addSpeak(c.front, lang, k + '音');
+      });
+      if (!(ipa.uk || ipa.us)) addSpeak(c.front, 'en-US', '朗读单词');
+      if ((c.eg || [])[0]) addSpeak(c.eg[0], 'en-US', '朗读例句');
+    }
+    if (c.source) {
+      const s = document.createElement('span'); s.className = 'mc2-source';
+      s.textContent = '来源 ' + c.source; box.append(s);
+    }
+  }
+
   function openCard(id, fromSession) {
     const c = byId[id]; if (!c) return;
     if (!fromSession) {
@@ -727,9 +845,10 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     }
     const built = compile(c);
     state = { card:c, segs:built.segs, groups:new Set(), allGroups:built.groups,
-              revealed:new Set(), choicePicked:{} };
+              revealed:new Set(), choicePicked:{}, hinted:false };
     $('mc2-card-tag').textContent = c.kind === 'word' ? 'word · 单词卡' : 'sl-brain · 知识卡';
     $('mc2-card-front').textContent = c.front || '（无卡面）';
+    renderWordHead(c);
     $('mc2-card-pos').textContent = (session.i + 1) + '/' + session.q.length;
     $('mc-grade').hidden = true; $('mc-grade').replaceChildren();
     renderBody(); updateHint(); renderToolbar(); buildKolb(c); renderHistory(c.id);
@@ -784,7 +903,7 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     if (settings.pad) add('手写板', togglePad);
     if (settings.known) add('标记熟知', markKnown, !!cur?.known);
     if (settings.pause) add('暂停复习', togglePause, !!cur?.paused);
-    if (settings.feedback) add('卡片反馈', () => { if (complete()) showGrade(); else revealAll(); });
+    if (settings.feedback) add('卡片反馈', () => { if (complete()) showGrade(); else revealAll(true); });
   }
   function togglePad() {
     const old = $('mc2-pad');
@@ -840,12 +959,33 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   }
 
   /* ---------- library / queue / quiz / history ---------- */
+  const FILTERS = [['all','全部'],['new','未学'],['learning','学习中'],['mastered','已掌握'],['wrong','错词本']];
+  function renderFilters() {
+    const box = $('mc2-filters'); box.replaceChildren();
+    FILTERS.forEach(([k, txt]) => {
+      const b = document.createElement('button'); b.type = 'button';
+      b.className = 'mc2-filter' + (session.filter === k ? ' active' : ''); b.textContent = txt;
+      b.addEventListener('click', () => { session.filter = k; renderFilters(); renderQueue(); });
+      box.append(b);
+    });
+  }
+  function filteredCards() {
+    const P = id => progress[id] || {};
+    if (session.filter === 'new') return all.filter(c => !P(c.id).reps).slice(0, 12);
+    if (session.filter === 'learning')
+      return all.filter(c => P(c.id).reps > 0 && !P(c.id).known && (P(c.id).stability || 0) < 21).slice(0, 12);
+    if (session.filter === 'mastered')
+      return all.filter(c => P(c.id).known || (P(c.id).stability || 0) >= 21).slice(0, 12);
+    if (session.filter === 'wrong') return wrong.map(id => byId[id]).filter(Boolean).slice(0, 12);
+    return queue().slice(0, 12);
+  }
   function renderQueue() {
-    const q = queue(), box = $('mc-queue');
-    $('mc-queue-info').textContent = '到期 ' + q.filter(c => progress[c.id]?.reps > 0).length +
-      ' 张 · 新卡 ' + q.filter(c => !progress[c.id]?.reps).length + ' 张 · 含 sl-brain 随机抽查（熟知 / 暂停复习的卡片已移出）';
+    const list = filteredCards(), box = $('mc-queue');
+    $('mc-queue-info').textContent = '当前筛选：' +
+      (FILTERS.find(x => x[0] === session.filter) || [])[1] + ' · ' + list.length +
+      ' 张 · 已掌握＝记忆稳定度 ≥ 21 天；错词本重练不计入正确率';
     box.replaceChildren();
-    q.slice(0, 12).forEach(c => {
+    list.forEach(c => {
       const r = progress[c.id] || {};
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'entry-card mc-queue-item'; b.dataset.id = c.id;
@@ -854,24 +994,36 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
       b.querySelector('strong').textContent = c.front;
       b.querySelector('small').textContent = r.known ? '已标熟知' : r.paused ? '暂停复习'
         : (r.reps ? '第 ' + (r.stage + 1) + ' 阶 · ' + fmtDue(r.due) : '新卡');
-      b.addEventListener('click', () => openCard(c.id));
+      b.addEventListener('click', () => { session.retry = session.filter === 'wrong'; openCard(c.id); });
       box.append(b);
     });
     renderStats();
   }
+  $('mc2-export').addEventListener('click', () => {
+    const cards = filteredCards();
+    const rows = cards.map(c => [c.front, String(c.back || c.claim || '').replace(/[\t\r\n]/g, ' ')].join('\t'));
+    const blob = new Blob(['\ufeff' + rows.join('\n')], { type:'text/csv;charset=utf-8' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = 'cards-anki-' + session.filter + '.csv'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
   function renderStats() {
     const seen = all.filter(c => progress[c.id]?.reps > 0);
     const due = seen.filter(c => progress[c.id].due <= Date.now()).length;
     const known = all.filter(c => progress[c.id]?.known).length;
     const paused = all.filter(c => progress[c.id]?.paused).length;
     const today = dayKey(Date.now());
-    const todayDone = new Set(hist.filter(h => dayKey(h.t) === today && h.g < 4).map(h => h.id)).size;
+    const firsts = hist.filter(h => h.first !== false && h.g < 4);
+    const todayFirst = firsts.filter(h => dayKey(h.t) === today);
+    const todayDone = new Set(todayFirst.map(h => h.id)).size;
+    const acc = todayFirst.length ? Math.round(todayFirst.filter(h => h.g > 0).length / todayFirst.length * 100) : 0;
     $('mc-stats').textContent = '总卡 ' + all.length + '（单词 ' + D.words.length +
       ' / 知识卡 ' + D.brainCards.length + '）· 已学 ' + seen.length +
       ' · 今日到期 ' + due + ' · 平均阶段 ' +
       (seen.length ? (seen.reduce((s, c) => s + progress[c.id].stage, 0) / seen.length).toFixed(1) : '0') +
-      ' · 今日已反馈 ' + todayDone + ' · 熟知 ' + known + ' · 暂停 ' + paused +
-      ' · 累计反馈 ' + hist.filter(h => h.g < 4).length;
+      ' · 今日已反馈 ' + todayDone + ' · 首次作答正确率 ' + acc + '%' +
+      ' · 错词 ' + wrong.length + ' · 熟知 ' + known + ' · 暂停 ' + paused +
+      ' · 累计反馈 ' + firsts.length;
   }
   function renderHistory(id) {
     const box = $('mc2-history'); if (!box) return;
@@ -968,37 +1120,87 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
     b.addEventListener('click', () => switchView(b.dataset.view)));
 
   $('mc2-card').addEventListener('click', revealNext);
-  $('mc2-show-all').addEventListener('click', revealAll);
+  $('mc2-show-all').addEventListener('click', () => revealAll(true));
   document.addEventListener('keydown', e => {
     const tag = (e.target && e.target.tagName || '').toLowerCase();
     if (tag === 'textarea' || tag === 'input' || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); revealNext(); }
-    else if (e.key === 'a' || e.key === 'A') revealAll();
+    else if (e.key === 'a' || e.key === 'A') revealAll(true);
     else if (e.key === 'h' || e.key === 'H') hideAnswer();
     else if (e.key === 'ArrowLeft') prevCard();
     else if (['1', '2', '3'].indexOf(e.key) >= 0 && !$('mc-grade').hidden) grade(Number(e.key) - 1);
   });
 
+  /* Active recall: meaning→word (distractors from the real card pool),
+   * spelling with character-level diff, and first-reaction self rating. */
+  function quizSense(c) {
+    const s = (c.senses || [])[0];
+    return s ? s.pos + ' ' + s.zh : String(c.back || c.claim || c.front || '').slice(0, 80);
+  }
+  function quizRecord(c, g, row) {
+    const first = !session.answered.has(c.id);
+    session.answered.add(c.id);
+    hist.push({ id:c.id, t:Date.now(), g, stage:(progress[c.id] || {}).stage || 0,
+                due:(progress[c.id] || {}).due || 0, first, quiz:true });
+    saveHist(); row.classList.add('answered'); renderStats();
+  }
+  function charDiff(answer, input) {
+    const out = document.createElement('div'); out.className = 'mc2-diff';
+    for (let i = 0; i < Math.max(answer.length, input.length); i++) {
+      const e = document.createElement('i');
+      e.className = (input[i] || '') === (answer[i] || '') ? 'ok' : 'bad';
+      e.textContent = input[i] || '·'; out.append(e);
+    }
+    return out;
+  }
   $('mc-test-start').addEventListener('click', () => {
     const box = $('mc-test'); box.replaceChildren();
-    shuffled(all).slice(0, 5).forEach((c, i) => {
-      const row = document.createElement('div'); row.className = 'mc-test-row';
-      const lab = document.createElement('span'); lab.textContent = (i + 1) + '. ' + c.front;
-      row.append(lab);
-      [['记得', 2], ['模糊', 1], ['忘了', 0]].forEach(([txt, v]) => {
-        const b = document.createElement('button'); b.type = 'button'; b.className = 'mc-btn'; b.textContent = txt;
-        b.addEventListener('click', () => {
-          const r = rec(c.id);
-          r.reps = (r.reps || 0) + 1; r.last = Date.now();
-          if (v === 0) { r.stage = 0; r.lapses++; r.due = Date.now() + 10 * 60000; }
-          else { r.stage = Math.min(INTS.length - 1, r.stage + (v === 2 ? 1 : 0)); r.due = Date.now() + (INTS[r.stage] || 1) * DAY; }
-          save();
-          hist.push({ id:c.id, t:Date.now(), g:v, stage:r.stage, due:r.due }); saveHist();
-          row.querySelectorAll('button').forEach(x => x.disabled = true);
-          row.classList.add('answered'); renderQueue(); renderStats(); renderHistory(c.id);
+    const pool = shuffled(all.filter(c => c.kind === 'word' && ((c.senses || []).length || c.back))).slice(0, 5);
+    pool.forEach((c, i) => {
+      const row = document.createElement('div'); row.className = 'mc2-quiz';
+      const q = document.createElement('p'); q.className = 'mc2-quiz-q';
+      q.textContent = (i + 1) + '. ' + quizSense(c);
+      row.append(q);
+      const note = () => {
+        const p = document.createElement('p'); p.className = 'mc-status';
+        p.textContent = '正确答案：' + c.front; row.append(p);
+      };
+      if (i % 3 === 0) {                       // 看义选词
+        const distract = shuffled(all.filter(x => x.kind === 'word' && x.id !== c.id)).slice(0, 3).map(x => x.front);
+        const ob = document.createElement('div'); ob.className = 'mc2-quiz-opts';
+        shuffled([c.front].concat(distract)).forEach(t => {
+          const b = document.createElement('button'); b.type = 'button'; b.className = 'mc-btn'; b.textContent = t;
+          b.addEventListener('click', () => {
+            const ok = t === c.front;
+            ob.querySelectorAll('button').forEach(x => x.disabled = true);
+            if (!ok) note(); quizRecord(c, ok ? 2 : 0, row);
+          });
+          ob.append(b);
         });
-        row.append(b);
-      });
+        row.append(ob);
+      } else if (i % 3 === 1) {                // 拼写 + 逐字符 diff
+        const inp = document.createElement('input'); inp.className = 'mc2-quiz-input'; inp.placeholder = '输入英文单词';
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'mc-btn'; b.textContent = '提交';
+        b.addEventListener('click', () => {
+          const val = inp.value.trim(), ok = val.toLowerCase() === String(c.front).toLowerCase();
+          inp.disabled = true; b.disabled = true;
+          row.append(charDiff(String(c.front), val));
+          if (!ok) note(); quizRecord(c, ok ? 2 : 0, row);
+        });
+        inp.addEventListener('keydown', e => { if (e.key === 'Enter') b.click(); });
+        row.append(inp, b);
+      } else {                                 // 第一反应自评
+        const ob = document.createElement('div'); ob.className = 'mc2-quiz-opts';
+        [['记得', 2], ['模糊', 1], ['忘了', 0]].forEach(([txt, v]) => {
+          const b = document.createElement('button'); b.type = 'button'; b.className = 'mc-btn';
+          b.textContent = txt + ' · ' + c.front;
+          b.addEventListener('click', () => {
+            ob.querySelectorAll('button').forEach(x => x.disabled = true); quizRecord(c, v, row);
+          });
+          ob.append(b);
+        });
+        row.append(ob);
+      }
       box.append(row);
     });
   });
@@ -1012,9 +1214,9 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   });
   $('mc-reset').addEventListener('click', () => {
     if (!confirm('清空全部复习进度与记忆历史？')) return;
-    progress = {}; hist = []; save(); saveHist();
-    session = { q:queue(), i:0, done:0, stack:[] };
-    renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention(); renderCalendar();
+    progress = {}; hist = []; wrong = []; save(); saveHist(); saveWrong();
+    session = { q:queue(), i:0, done:0, stack:[], answered:new Set(), retry:false, filter:'all' };
+    renderFilters(); renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention(); renderCalendar();
     if (session.q.length) openCard(session.q[0].id, true);
   });
   $('mc-generated').textContent = '生成于 ' + (D.generatedAt || '').slice(0, 16).replace('T', ' ');
@@ -1026,7 +1228,7 @@ JS = r"""/* Markji-style card abilities on top of the Kolb x forgetting-curve lo
   // Pure static page: card pool is materialised by build_memory_cards.py
   // through a direct in-process sl-brain gateway API call, never a listener.
   session.q = queue();
-  renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention();
+  renderFilters(); renderProgress(); renderQueue(); renderStats(); renderCurves(); renderRetention();
   renderCalendar(); renderSettings(); renderToolbar();
   if (session.q.length) openCard(session.q[0].id, true);
 })();
